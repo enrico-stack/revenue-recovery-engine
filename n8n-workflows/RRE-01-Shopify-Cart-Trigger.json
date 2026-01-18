@@ -1,0 +1,311 @@
+{
+  "name": "RRE-01-Shopify-Cart-Trigger",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "shopify-checkout",
+        "authentication": "none",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "id": "shopify-webhook",
+      "name": "Shopify Checkout Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [260, 300],
+      "webhookId": "shopify-checkout",
+      "notes": "Receives checkouts/create webhook from Shopify"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Verify Shopify webhook signature (HMAC)\nconst crypto = require('crypto');\n\nconst shopifySecret = $env.SHOPIFY_WEBHOOK_SECRET;\nconst hmacHeader = $input.first().headers['x-shopify-hmac-sha256'];\nconst body = $input.first().body;\n\nif (shopifySecret && hmacHeader) {\n  const generatedHash = crypto\n    .createHmac('sha256', shopifySecret)\n    .update(JSON.stringify(body), 'utf8')\n    .digest('base64');\n  \n  if (generatedHash !== hmacHeader) {\n    throw new Error('Invalid Shopify webhook signature');\n  }\n}\n\n// Extract checkout data\nconst checkout = body;\n\n// Only process checkouts with customer info\nif (!checkout.email && !checkout.phone && !checkout.customer?.id) {\n  return { skip: true, reason: 'No customer identifier' };\n}\n\n// Format cart items\nconst cartItems = (checkout.line_items || []).map(item => ({\n  product_id: item.product_id,\n  variant_id: item.variant_id,\n  title: item.title,\n  variant_title: item.variant_title,\n  quantity: item.quantity,\n  price: parseFloat(item.price),\n  image_url: item.image_url || item.featured_image?.url\n}));\n\nreturn {\n  skip: false,\n  checkout_id: checkout.id || checkout.token,\n  checkout_token: checkout.token,\n  email: checkout.email,\n  phone: checkout.phone || checkout.billing_address?.phone || checkout.shipping_address?.phone,\n  first_name: checkout.billing_address?.first_name || checkout.shipping_address?.first_name,\n  last_name: checkout.billing_address?.last_name || checkout.shipping_address?.last_name,\n  shopify_customer_id: checkout.customer?.id?.toString(),\n  cart_value: parseFloat(checkout.total_price || checkout.subtotal_price || 0),\n  currency: checkout.currency || 'EUR',\n  cart_items: cartItems,\n  abandoned_url: checkout.abandoned_checkout_url || checkout.web_url,\n  shop_domain: checkout.shop_domain || $input.first().headers['x-shopify-shop-domain'],\n  created_at: checkout.created_at,\n  updated_at: checkout.updated_at\n};"
+      },
+      "id": "extract-checkout-data",
+      "name": "Extract Checkout Data",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "skip-check",
+              "leftValue": "={{ $json.skip }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "notEquals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "should-process",
+      "name": "Should Process?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [700, 300]
+    },
+    {
+      "parameters": {
+        "unit": "minutes",
+        "amount": 60
+      },
+      "id": "wait-for-abandonment",
+      "name": "Wait 60 Minutes",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [920, 300],
+      "notes": "Wait for cart abandonment window"
+    },
+    {
+      "parameters": {
+        "resource": "order",
+        "operation": "getAll",
+        "limit": 1,
+        "filters": {
+          "email": "={{ $('Extract Checkout Data').item.json.email }}",
+          "created_at_min": "={{ $('Extract Checkout Data').item.json.created_at }}"
+        },
+        "options": {}
+      },
+      "id": "check-order-completed",
+      "name": "Check If Order Completed",
+      "type": "n8n-nodes-base.shopify",
+      "typeVersion": 1,
+      "position": [1140, 300],
+      "credentials": {
+        "shopifyApi": {
+          "id": "SHOPIFY_CREDENTIALS_ID",
+          "name": "Shopify API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "no-order",
+              "leftValue": "={{ $json.length }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "is-abandoned",
+      "name": "Is Abandoned?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1360, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Prepare payload for orchestrator\nconst checkoutData = $('Extract Checkout Data').item.json;\n\nreturn {\n  event_type: 'abandoned_cart',\n  source_platform: 'shopify',\n  source_event_id: checkoutData.checkout_id,\n  \n  // Customer data\n  email: checkoutData.email,\n  phone: checkoutData.phone,\n  first_name: checkoutData.first_name,\n  last_name: checkoutData.last_name,\n  shopify_customer_id: checkoutData.shopify_customer_id,\n  \n  // Cart data\n  cart_value: checkoutData.cart_value,\n  cart_currency: checkoutData.currency,\n  cart_data: {\n    items: checkoutData.cart_items,\n    checkout_token: checkoutData.checkout_token,\n    shop_domain: checkoutData.shop_domain\n  },\n  \n  // Recovery URL\n  abandoned_url: checkoutData.abandoned_url,\n  \n  // Metadata\n  metadata: {\n    checkout_created_at: checkoutData.created_at,\n    checkout_updated_at: checkoutData.updated_at,\n    wait_duration_minutes: 60\n  }\n};"
+      },
+      "id": "prepare-orchestrator-payload",
+      "name": "Prepare Orchestrator Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1580, 200]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.N8N_WEBHOOK_BASE_URL }}/webhook/recovery-orchestrator",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "call-orchestrator",
+      "name": "Call Orchestrator",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1800, 200],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "N8N_INTERNAL_AUTH_ID",
+          "name": "n8n Internal Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Log the result\nconst result = $input.first().json;\nconst checkoutData = $('Extract Checkout Data').item.json;\n\nreturn {\n  status: result.success ? 'recovery_initiated' : 'recovery_skipped',\n  checkout_id: checkoutData.checkout_id,\n  email: checkoutData.email,\n  cart_value: checkoutData.cart_value,\n  orchestrator_response: result,\n  timestamp: new Date().toISOString()\n};"
+      },
+      "id": "log-result",
+      "name": "Log Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2020, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Order was completed, no recovery needed\nconst checkoutData = $('Extract Checkout Data').item.json;\n\nreturn {\n  status: 'order_completed',\n  checkout_id: checkoutData.checkout_id,\n  email: checkoutData.email,\n  message: 'Customer completed purchase, no recovery needed',\n  timestamp: new Date().toISOString()\n};"
+      },
+      "id": "log-order-completed",
+      "name": "Log Order Completed",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1580, 400]
+    },
+    {
+      "parameters": {},
+      "id": "no-op-skip",
+      "name": "Skip - No Customer",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [920, 500]
+    }
+  ],
+  "connections": {
+    "Shopify Checkout Webhook": {
+      "main": [
+        [
+          {
+            "node": "Extract Checkout Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Checkout Data": {
+      "main": [
+        [
+          {
+            "node": "Should Process?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Should Process?": {
+      "main": [
+        [
+          {
+            "node": "Wait 60 Minutes",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Skip - No Customer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait 60 Minutes": {
+      "main": [
+        [
+          {
+            "node": "Check If Order Completed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check If Order Completed": {
+      "main": [
+        [
+          {
+            "node": "Is Abandoned?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Abandoned?": {
+      "main": [
+        [
+          {
+            "node": "Prepare Orchestrator Payload",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Order Completed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Orchestrator Payload": {
+      "main": [
+        [
+          {
+            "node": "Call Orchestrator",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Call Orchestrator": {
+      "main": [
+        [
+          {
+            "node": "Log Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "Revenue Recovery Engine"
+    },
+    {
+      "name": "Phase 1"
+    },
+    {
+      "name": "Trigger"
+    },
+    {
+      "name": "Shopify"
+    }
+  ],
+  "triggerCount": 0,
+  "pinData": {},
+  "notes": "## Shopify Cart Abandonment Trigger\n\n### Setup Instructions:\n1. In Shopify Admin, go to Settings > Notifications > Webhooks\n2. Create a new webhook for 'Checkout creation'\n3. Set the URL to: {your-n8n-url}/webhook/shopify-checkout\n4. Set the format to JSON\n\n### Environment Variables Required:\n- SHOPIFY_WEBHOOK_SECRET: Your Shopify webhook verification secret\n- N8N_WEBHOOK_BASE_URL: Base URL of your n8n instance\n\n### Flow:\n1. Receives Shopify checkout webhook\n2. Extracts customer and cart data\n3. Waits 60 minutes\n4. Checks if order was completed\n5. If abandoned, calls Central Orchestrator"
+}

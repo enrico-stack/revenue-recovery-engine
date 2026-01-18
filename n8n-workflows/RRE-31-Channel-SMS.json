@@ -1,0 +1,300 @@
+{
+  "name": "RRE-31-Channel-SMS",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "send-recovery-sms",
+        "authentication": "headerAuth",
+        "options": {
+          "responseMode": "responseNode"
+        }
+      },
+      "id": "webhook-trigger",
+      "name": "SMS Request Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [260, 300],
+      "webhookId": "send-recovery-sms"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Validate and prepare SMS data\nconst input = $input.first().json;\n\n// Required fields\nif (!input.case_id) throw new Error('Missing case_id');\nif (!input.customer_phone) throw new Error('Missing customer_phone');\nif (!input.template_type) throw new Error('Missing template_type');\n\n// Normalize phone number (ensure E.164 format)\nlet phone = input.customer_phone.replace(/[^0-9+]/g, '');\nif (!phone.startsWith('+')) {\n  // Assume EU number if no country code\n  phone = '+' + phone;\n}\n\nreturn {\n  case_id: input.case_id,\n  customer_id: input.customer_id,\n  to_phone: phone,\n  customer_name: input.customer_name || 'there',\n  template_type: input.template_type, // 'cart_reminder', 'payment_reminder', 'vip_alert', 'final_chance'\n  \n  // Cart/Order context\n  cart_value: input.cart_value || 0,\n  cart_currency: input.cart_currency || 'EUR',\n  abandoned_url: input.abandoned_url,\n  \n  // Discount info\n  discount_code: input.discount_code,\n  discount_percent: input.discount_percent || 0,\n  \n  // Customization\n  custom_message: input.custom_message,\n  \n  // Metadata for tracking\n  source_platform: input.source_platform || 'shopify',\n  sequence_step: input.sequence_step || 1\n};"
+      },
+      "id": "validate-input",
+      "name": "Validate Input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM public.should_contact_customer(\n  '{{ $json.customer_id }}'::UUID,\n  'sms',\n  2,  -- max 2 SMS per 24h\n  6   -- min 6 hours between SMS\n) as result",
+        "options": {}
+      },
+      "id": "check-contact-allowed",
+      "name": "Check Contact Allowed",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [700, 300],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "can-contact",
+              "leftValue": "={{ $json.result.can_contact }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "is-allowed",
+      "name": "Contact Allowed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [920, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build SMS content based on template type\nconst data = $('Validate Input').item.json;\n\n// Format currency\nconst formatCurrency = (amount, currency) => {\n  return new Intl.NumberFormat('en-EU', { style: 'currency', currency }).format(amount);\n};\n\nconst templates = {\n  cart_reminder: {\n    message: `Hi ${data.customer_name}! You left items worth ${formatCurrency(data.cart_value, data.cart_currency)} in your cart. Complete your order: ${data.abandoned_url}${data.discount_code ? ` Use code ${data.discount_code} for ${data.discount_percent}% off!` : ''}`\n  },\n  payment_reminder: {\n    message: `Hi ${data.customer_name}, we noticed an issue with your recent payment of ${formatCurrency(data.cart_value, data.cart_currency)}. Please update your payment method: ${data.abandoned_url}`\n  },\n  vip_alert: {\n    message: `Hi ${data.customer_name}! As a valued customer, we've saved your cart (${formatCurrency(data.cart_value, data.cart_currency)}) and have a special ${data.discount_percent}% discount waiting for you. Use code ${data.discount_code}: ${data.abandoned_url}`\n  },\n  final_chance: {\n    message: `Last chance ${data.customer_name}! Your cart expires soon. Get ${data.discount_percent}% off with code ${data.discount_code}. Complete now: ${data.abandoned_url}`\n  },\n  subscription_failed: {\n    message: `Hi ${data.customer_name}, your subscription payment failed. Please update your payment method to continue your service: ${data.abandoned_url}`\n  }\n};\n\nconst template = templates[data.template_type] || templates.cart_reminder;\n\n// Use custom message if provided, otherwise use template\nlet message = data.custom_message || template.message;\n\n// Ensure message is within SMS limits (160 chars for single SMS, 1600 for concatenated)\nif (message.length > 1600) {\n  message = message.substring(0, 1597) + '...';\n}\n\nreturn {\n  ...data,\n  message: message,\n  message_length: message.length,\n  sms_segments: Math.ceil(message.length / 160)\n};"
+      },
+      "id": "build-sms-content",
+      "name": "Build SMS Content",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1140, 200]
+    },
+    {
+      "parameters": {
+        "from": "={{ $env.TWILIO_PHONE_NUMBER }}",
+        "to": "={{ $json.to_phone }}",
+        "message": "={{ $json.message }}"
+      },
+      "id": "send-via-twilio",
+      "name": "Send via Twilio",
+      "type": "n8n-nodes-base.twilio",
+      "typeVersion": 1,
+      "position": [1360, 200],
+      "credentials": {
+        "twilioApi": {
+          "id": "TWILIO_CREDENTIALS_ID",
+          "name": "Twilio API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT public.record_touchpoint(\n  '{{ $('Validate Input').item.json.case_id }}'::UUID,\n  'sms',\n  '{{ $('Validate Input').item.json.template_type }}',\n  NULL,\n  '{{ $('Build SMS Content').item.json.message.substring(0, 100).replace(/'/g, \"''\") }}...',\n  {{ $('Validate Input').item.json.discount_code ? \"'\" + $('Validate Input').item.json.discount_code + \"'\" : 'NULL' }},\n  {{ $('Validate Input').item.json.discount_percent || 'NULL' }},\n  '{{ $json.sid }}',\n  '{{ $('Validate Input').item.json.template_type }}'\n) as result",
+        "options": {}
+      },
+      "id": "record-touchpoint",
+      "name": "Record Touchpoint",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1580, 200],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Update daily stats for SMS\nINSERT INTO public.daily_revenue_stats (stat_date, sms_sent)\nVALUES (CURRENT_DATE, 1)\nON CONFLICT (stat_date)\nDO UPDATE SET\n  sms_sent = daily_revenue_stats.sms_sent + 1,\n  updated_at = NOW()",
+        "options": {}
+      },
+      "id": "update-daily-stats",
+      "name": "Update Daily Stats",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1800, 200],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"success\": true,\n  \"message_sid\": \"{{ $('Send via Twilio').item.json.sid }}\",\n  \"touchpoint_id\": \"{{ $('Record Touchpoint').item.json.result.touchpoint_id }}\",\n  \"channel\": \"sms\",\n  \"template\": \"{{ $('Validate Input').item.json.template_type }}\",\n  \"sms_segments\": {{ $('Build SMS Content').item.json.sms_segments }}\n}",
+        "options": {}
+      },
+      "id": "respond-success",
+      "name": "Respond Success",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [2020, 200]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"success\": false,\n  \"reason\": \"contact_limit_reached\",\n  \"details\": {{ JSON.stringify($json.result) }}\n}",
+        "options": {
+          "responseCode": 429
+        }
+      },
+      "id": "respond-rate-limited",
+      "name": "Respond Rate Limited",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1140, 400]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"success\": false,\n  \"error\": \"{{ $json.message || 'Failed to send SMS' }}\"\n}",
+        "options": {
+          "responseCode": 500
+        }
+      },
+      "id": "respond-error",
+      "name": "Respond Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1580, 400]
+    }
+  ],
+  "connections": {
+    "SMS Request Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate Input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Input": {
+      "main": [
+        [
+          {
+            "node": "Check Contact Allowed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Contact Allowed": {
+      "main": [
+        [
+          {
+            "node": "Contact Allowed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Contact Allowed?": {
+      "main": [
+        [
+          {
+            "node": "Build SMS Content",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Rate Limited",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build SMS Content": {
+      "main": [
+        [
+          {
+            "node": "Send via Twilio",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send via Twilio": {
+      "main": [
+        [
+          {
+            "node": "Record Touchpoint",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record Touchpoint": {
+      "main": [
+        [
+          {
+            "node": "Update Daily Stats",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update Daily Stats": {
+      "main": [
+        [
+          {
+            "node": "Respond Success",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "Revenue Recovery Engine"
+    },
+    {
+      "name": "Phase 2"
+    },
+    {
+      "name": "Channel"
+    },
+    {
+      "name": "SMS"
+    }
+  ],
+  "triggerCount": 0,
+  "pinData": {},
+  "notes": "## SMS Channel Workflow (Twilio)\n\n### Setup Instructions:\n\n1. **Twilio Account Setup:**\n   - Create a Twilio account at https://twilio.com\n   - Get a phone number with SMS capability\n   - Get your Account SID and Auth Token\n\n2. **n8n Credentials:**\n   - Create Twilio API credential:\n     - Account SID\n     - Auth Token\n\n3. **Environment Variables:**\n   - `TWILIO_PHONE_NUMBER`: Your Twilio phone number (E.164 format, e.g., +1234567890)\n\n### Template Types:\n- `cart_reminder` - Standard cart abandonment\n- `payment_reminder` - Payment failure notification\n- `vip_alert` - VIP customer special offer\n- `final_chance` - Urgency/last chance message\n- `subscription_failed` - Subscription payment issue\n\n### Rate Limits:\n- Max 2 SMS per customer per 24 hours\n- Min 6 hours between SMS to same customer\n\n### Request Payload:\n```json\n{\n  \"case_id\": \"uuid\",\n  \"customer_id\": \"uuid\",\n  \"customer_phone\": \"+1234567890\",\n  \"customer_name\": \"John\",\n  \"template_type\": \"cart_reminder\",\n  \"cart_value\": 199.99,\n  \"cart_currency\": \"EUR\",\n  \"abandoned_url\": \"https://...\",\n  \"discount_code\": \"SAVE10\",\n  \"discount_percent\": 10\n}\n```\n\n### SMS Best Practices:\n- Keep messages under 160 characters when possible\n- Include clear call-to-action\n- Personalize with customer name\n- Include discount code prominently\n- Use URL shortener for links (configured in Twilio)"
+}

@@ -1,0 +1,330 @@
+{
+  "name": "RRE-02-WooCommerce-Cart-Trigger",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "woocommerce-cart",
+        "authentication": "headerAuth",
+        "options": {}
+      },
+      "id": "woocommerce-webhook",
+      "name": "WooCommerce Cart Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [260, 300],
+      "webhookId": "woocommerce-cart",
+      "notes": "Receives cart data from WooCommerce plugin"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extract WooCommerce cart data\n// This assumes you're using a plugin like 'WooCommerce Cart Abandonment Recovery'\n// or a custom integration that sends cart data\n\nconst input = $input.first().json;\n\n// Validate required fields\nif (!input.email && !input.billing?.email) {\n  return { skip: true, reason: 'No email provided' };\n}\n\n// Extract cart items\nconst cartItems = (input.cart_contents || input.items || []).map(item => ({\n  product_id: item.product_id,\n  variation_id: item.variation_id,\n  name: item.name || item.product_name,\n  quantity: parseInt(item.quantity) || 1,\n  price: parseFloat(item.price || item.line_total) || 0,\n  image_url: item.image || item.thumbnail\n}));\n\n// Calculate cart total if not provided\nconst cartTotal = input.cart_total || input.total || \n  cartItems.reduce((sum, item) => sum + (item.price * item.quantity), 0);\n\nreturn {\n  skip: false,\n  cart_id: input.cart_id || input.session_id || `wc_${Date.now()}`,\n  session_key: input.session_key,\n  email: input.email || input.billing?.email,\n  phone: input.phone || input.billing?.phone,\n  first_name: input.first_name || input.billing?.first_name,\n  last_name: input.last_name || input.billing?.last_name,\n  woocommerce_customer_id: input.customer_id?.toString() || input.user_id?.toString(),\n  cart_value: parseFloat(cartTotal),\n  currency: input.currency || 'EUR',\n  cart_items: cartItems,\n  checkout_url: input.checkout_url || input.cart_url,\n  site_url: input.site_url,\n  created_at: input.created_at || new Date().toISOString(),\n  updated_at: input.updated_at || new Date().toISOString()\n};"
+      },
+      "id": "extract-cart-data",
+      "name": "Extract Cart Data",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "skip-check",
+              "leftValue": "={{ $json.skip }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "notEquals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "should-process",
+      "name": "Should Process?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [700, 300]
+    },
+    {
+      "parameters": {
+        "unit": "minutes",
+        "amount": 60
+      },
+      "id": "wait-for-abandonment",
+      "name": "Wait 60 Minutes",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [920, 300],
+      "notes": "Wait for cart abandonment window"
+    },
+    {
+      "parameters": {
+        "resource": "order",
+        "operation": "getAll",
+        "returnAll": false,
+        "limit": 5,
+        "options": {
+          "after": "={{ $('Extract Cart Data').item.json.created_at }}",
+          "search": "={{ $('Extract Cart Data').item.json.email }}"
+        }
+      },
+      "id": "check-woo-orders",
+      "name": "Check WooCommerce Orders",
+      "type": "n8n-nodes-base.wooCommerce",
+      "typeVersion": 1,
+      "position": [1140, 300],
+      "credentials": {
+        "wooCommerceApi": {
+          "id": "WOOCOMMERCE_CREDENTIALS_ID",
+          "name": "WooCommerce API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Check if any recent orders match the cart\nconst orders = $input.all();\nconst cartData = $('Extract Cart Data').item.json;\nconst cartCreatedAt = new Date(cartData.created_at);\n\n// Look for orders placed after cart was created\nconst matchingOrders = orders.filter(order => {\n  const orderDate = new Date(order.json.date_created);\n  const orderEmail = order.json.billing?.email?.toLowerCase();\n  const cartEmail = cartData.email?.toLowerCase();\n  \n  // Order must be after cart creation and match email\n  return orderDate > cartCreatedAt && orderEmail === cartEmail;\n});\n\nreturn {\n  is_abandoned: matchingOrders.length === 0,\n  order_count: matchingOrders.length,\n  cart_id: cartData.cart_id,\n  email: cartData.email\n};"
+      },
+      "id": "check-if-abandoned",
+      "name": "Check If Abandoned",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1360, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "abandoned",
+              "leftValue": "={{ $json.is_abandoned }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "is-abandoned",
+      "name": "Is Abandoned?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1580, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Prepare payload for orchestrator\nconst cartData = $('Extract Cart Data').item.json;\n\nreturn {\n  event_type: 'abandoned_cart',\n  source_platform: 'woocommerce',\n  source_event_id: cartData.cart_id,\n  \n  // Customer data\n  email: cartData.email,\n  phone: cartData.phone,\n  first_name: cartData.first_name,\n  last_name: cartData.last_name,\n  woocommerce_customer_id: cartData.woocommerce_customer_id,\n  \n  // Cart data\n  cart_value: cartData.cart_value,\n  cart_currency: cartData.currency,\n  cart_data: {\n    items: cartData.cart_items,\n    session_key: cartData.session_key,\n    site_url: cartData.site_url\n  },\n  \n  // Recovery URL\n  abandoned_url: cartData.checkout_url,\n  \n  // Metadata\n  metadata: {\n    cart_created_at: cartData.created_at,\n    cart_updated_at: cartData.updated_at,\n    wait_duration_minutes: 60\n  }\n};"
+      },
+      "id": "prepare-orchestrator-payload",
+      "name": "Prepare Orchestrator Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1800, 200]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.N8N_WEBHOOK_BASE_URL }}/webhook/recovery-orchestrator",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "call-orchestrator",
+      "name": "Call Orchestrator",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2020, 200],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "N8N_INTERNAL_AUTH_ID",
+          "name": "n8n Internal Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Log the result\nconst result = $input.first().json;\nconst cartData = $('Extract Cart Data').item.json;\n\nreturn {\n  status: result.success ? 'recovery_initiated' : 'recovery_skipped',\n  cart_id: cartData.cart_id,\n  email: cartData.email,\n  cart_value: cartData.cart_value,\n  orchestrator_response: result,\n  timestamp: new Date().toISOString()\n};"
+      },
+      "id": "log-result",
+      "name": "Log Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2240, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Order was completed, no recovery needed\nconst cartData = $('Extract Cart Data').item.json;\n\nreturn {\n  status: 'order_completed',\n  cart_id: cartData.cart_id,\n  email: cartData.email,\n  message: 'Customer completed purchase, no recovery needed',\n  timestamp: new Date().toISOString()\n};"
+      },
+      "id": "log-order-completed",
+      "name": "Log Order Completed",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1800, 400]
+    },
+    {
+      "parameters": {},
+      "id": "no-op-skip",
+      "name": "Skip - No Email",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [920, 500]
+    }
+  ],
+  "connections": {
+    "WooCommerce Cart Webhook": {
+      "main": [
+        [
+          {
+            "node": "Extract Cart Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Cart Data": {
+      "main": [
+        [
+          {
+            "node": "Should Process?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Should Process?": {
+      "main": [
+        [
+          {
+            "node": "Wait 60 Minutes",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Skip - No Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait 60 Minutes": {
+      "main": [
+        [
+          {
+            "node": "Check WooCommerce Orders",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check WooCommerce Orders": {
+      "main": [
+        [
+          {
+            "node": "Check If Abandoned",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check If Abandoned": {
+      "main": [
+        [
+          {
+            "node": "Is Abandoned?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Abandoned?": {
+      "main": [
+        [
+          {
+            "node": "Prepare Orchestrator Payload",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Order Completed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Orchestrator Payload": {
+      "main": [
+        [
+          {
+            "node": "Call Orchestrator",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Call Orchestrator": {
+      "main": [
+        [
+          {
+            "node": "Log Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "Revenue Recovery Engine"
+    },
+    {
+      "name": "Phase 1"
+    },
+    {
+      "name": "Trigger"
+    },
+    {
+      "name": "WooCommerce"
+    }
+  ],
+  "triggerCount": 0,
+  "pinData": {},
+  "notes": "## WooCommerce Cart Abandonment Trigger\n\n### Setup Instructions:\n1. Install a WooCommerce cart abandonment plugin or create custom integration\n2. Configure the plugin to send cart data to: {your-n8n-url}/webhook/woocommerce-cart\n3. Set up authentication header for security\n\n### Recommended Plugins:\n- WooCommerce Cart Abandonment Recovery (Free)\n- Abandoned Cart Lite for WooCommerce\n- Custom REST API integration\n\n### Expected Payload Format:\n```json\n{\n  \"email\": \"customer@example.com\",\n  \"first_name\": \"John\",\n  \"last_name\": \"Doe\",\n  \"cart_contents\": [...],\n  \"cart_total\": 199.99,\n  \"checkout_url\": \"https://store.com/checkout\"\n}\n```\n\n### Environment Variables Required:\n- N8N_WEBHOOK_BASE_URL: Base URL of your n8n instance\n\n### Flow:\n1. Receives cart data from WooCommerce\n2. Extracts customer and cart information\n3. Waits 60 minutes\n4. Checks for completed orders\n5. If abandoned, calls Central Orchestrator"
+}

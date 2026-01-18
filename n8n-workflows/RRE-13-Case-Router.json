@@ -1,0 +1,315 @@
+{
+  "name": "RRE-13-Case-Router",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "route-case",
+        "authentication": "headerAuth",
+        "options": {}
+      },
+      "id": "webhook-trigger",
+      "name": "Route Case Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [260, 300],
+      "webhookId": "route-case",
+      "notes": "Called by Orchestrator after AI scoring to determine routing"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Validate and prepare routing input\nconst input = $input.first().json;\n\nif (!input.case_id) throw new Error('Missing case_id');\nif (!input.ai_score) throw new Error('Missing ai_score');\n\nreturn {\n  case_id: input.case_id,\n  customer_id: input.customer_id,\n  case_type: input.case_type || 'abandoned_cart',\n  \n  // AI scoring results\n  recovery_score: input.ai_score.recovery_score || 50,\n  confidence: input.ai_score.confidence || 'medium',\n  recommended_strategy: input.ai_score.recommended_strategy || 'standard',\n  recommended_channels: input.ai_score.recommended_channels || ['email'],\n  recommended_discount: input.ai_score.recommended_discount || 0,\n  urgency_level: input.ai_score.urgency_level || 'medium',\n  objections_likely: input.ai_score.objections_likely || [],\n  personalization_hints: input.ai_score.personalization_hints || [],\n  \n  // Cart/transaction data\n  cart_value: input.cart_value || 0,\n  cart_currency: input.cart_currency || 'EUR',\n  \n  // Customer data\n  customer_tier: input.customer?.tier || 'standard',\n  customer_email_opt_in: input.customer?.email_opt_in !== false,\n  customer_sms_opt_in: input.customer?.sms_opt_in === true,\n  customer_whatsapp_opt_in: input.customer?.whatsapp_opt_in === true,\n  \n  // Source info\n  source_platform: input.source_platform || 'shopify'\n};"
+      },
+      "id": "validate-input",
+      "name": "Validate Input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Determine sequence type based on case characteristics\nconst input = $input.first().json;\n\n// Routing logic\nlet sequenceType = 'standard_cart';\nlet priority = 'normal';\nlet sequenceWebhook = '';\n\n// Route based on case type first\nif (input.case_type === 'payment_failure') {\n  sequenceType = 'payment_failure';\n  priority = 'high';\n  sequenceWebhook = '/webhook/payment-sequence';\n}\nelse if (input.case_type === 'browse_abandonment') {\n  sequenceType = 'browse_abandonment';\n  priority = 'low';\n  sequenceWebhook = '/webhook/browse-sequence';\n}\nelse {\n  // Abandoned cart routing based on value and score\n  const isVIP = input.customer_tier === 'vip' || input.customer_tier === 'platinum';\n  const isHighValue = input.cart_value >= 500;\n  const isHighScore = input.recovery_score >= 75;\n  \n  if (isVIP || isHighValue) {\n    sequenceType = 'vip_cart';\n    priority = 'high';\n    sequenceWebhook = '/webhook/vip-sequence';\n  } else if (input.recommended_strategy === 'aggressive' && isHighScore) {\n    sequenceType = 'aggressive_cart';\n    priority = 'high';\n    sequenceWebhook = '/webhook/aggressive-sequence';\n  } else if (input.recommended_strategy === 'gentle' || input.recovery_score < 30) {\n    sequenceType = 'gentle_cart';\n    priority = 'low';\n    sequenceWebhook = '/webhook/gentle-sequence';\n  } else {\n    sequenceType = 'standard_cart';\n    priority = 'normal';\n    sequenceWebhook = '/webhook/standard-sequence';\n  }\n}\n\n// Determine initial discount\nlet initialDiscount = 0;\nif (input.recommended_discount > 0) {\n  // Start at recommended or base tier\n  initialDiscount = Math.min(input.recommended_discount, 5);\n  if (sequenceType === 'vip_cart') {\n    initialDiscount = Math.min(input.recommended_discount, 10);\n  }\n}\n\n// Determine max discount based on sequence type\nlet maxDiscount = 15;\nif (sequenceType === 'vip_cart') maxDiscount = 20;\nif (sequenceType === 'gentle_cart') maxDiscount = 10;\nif (sequenceType === 'payment_failure') maxDiscount = 5; // Payment failures don't need discounts\n\nreturn {\n  ...input,\n  routing: {\n    sequence_type: sequenceType,\n    priority: priority,\n    sequence_webhook: sequenceWebhook,\n    initial_discount_percent: initialDiscount,\n    max_discount_percent: maxDiscount\n  }\n};"
+      },
+      "id": "determine-sequence",
+      "name": "Determine Sequence",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [700, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Determine channel priority order\nconst input = $input.first().json;\n\n// Filter channels by opt-in status\nconst availableChannels = [];\n\nif (input.customer_email_opt_in) {\n  availableChannels.push('email');\n}\nif (input.customer_sms_opt_in) {\n  availableChannels.push('sms');\n}\nif (input.customer_whatsapp_opt_in) {\n  availableChannels.push('whatsapp');\n}\n\n// Always allow chatbot (passive channel)\navailableChannels.push('chatbot');\n\n// Prioritize based on AI recommendation\nconst recommendedChannels = input.recommended_channels || ['email'];\nconst channelPriority = [];\n\n// Add recommended channels first (if available)\nfor (const channel of recommendedChannels) {\n  if (availableChannels.includes(channel) && !channelPriority.includes(channel)) {\n    channelPriority.push(channel);\n  }\n}\n\n// Add remaining available channels\nfor (const channel of availableChannels) {\n  if (!channelPriority.includes(channel)) {\n    channelPriority.push(channel);\n  }\n}\n\n// Determine primary and fallback channels\nconst primaryChannel = channelPriority[0] || 'email';\nconst secondaryChannel = channelPriority[1] || null;\nconst tertiaryChannel = channelPriority[2] || null;\n\nreturn {\n  ...input,\n  channels: {\n    available: availableChannels,\n    priority_order: channelPriority,\n    primary: primaryChannel,\n    secondary: secondaryChannel,\n    tertiary: tertiaryChannel,\n    enable_chatbot: true\n  }\n};"
+      },
+      "id": "determine-channels",
+      "name": "Determine Channels",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [920, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build sequence schedule based on routing\nconst input = $input.first().json;\nconst sequenceType = input.routing.sequence_type;\nconst urgencyLevel = input.urgency_level;\n\n// Define sequence timings (in hours)\nlet schedule = [];\n\nswitch (sequenceType) {\n  case 'vip_cart':\n    // VIP: Faster, more personal\n    schedule = [\n      { step: 0, delay_hours: 0.5, channel: 'email', template: 'vip_reminder_1', discount: input.routing.initial_discount_percent },\n      { step: 1, delay_hours: 4, channel: 'sms', template: 'vip_sms', discount: input.routing.initial_discount_percent },\n      { step: 2, delay_hours: 24, channel: 'whatsapp', template: 'vip_whatsapp', discount: input.routing.initial_discount_percent + 5 },\n      { step: 3, delay_hours: 48, channel: 'email', template: 'vip_final', discount: input.routing.max_discount_percent }\n    ];\n    break;\n    \n  case 'aggressive_cart':\n    // Aggressive: More touchpoints, faster escalation\n    schedule = [\n      { step: 0, delay_hours: 0.5, channel: 'email', template: 'cart_reminder_1', discount: input.routing.initial_discount_percent },\n      { step: 1, delay_hours: 6, channel: 'sms', template: 'cart_sms_urgent', discount: input.routing.initial_discount_percent + 5 },\n      { step: 2, delay_hours: 18, channel: 'email', template: 'cart_reminder_2', discount: 10 },\n      { step: 3, delay_hours: 36, channel: 'email', template: 'cart_final', discount: input.routing.max_discount_percent }\n    ];\n    break;\n    \n  case 'gentle_cart':\n    // Gentle: Fewer touchpoints, longer delays\n    schedule = [\n      { step: 0, delay_hours: 2, channel: 'email', template: 'cart_reminder_soft', discount: 0 },\n      { step: 1, delay_hours: 72, channel: 'email', template: 'cart_reminder_helpful', discount: input.routing.initial_discount_percent }\n    ];\n    break;\n    \n  case 'payment_failure':\n    // Payment: Immediate, focused on resolution\n    schedule = [\n      { step: 0, delay_hours: 0, channel: 'email', template: 'payment_failed', discount: 0 },\n      { step: 1, delay_hours: 24, channel: 'sms', template: 'payment_reminder_sms', discount: 0 },\n      { step: 2, delay_hours: 72, channel: 'email', template: 'payment_final', discount: 5 }\n    ];\n    break;\n    \n  case 'browse_abandonment':\n    // Browse: Low intensity\n    schedule = [\n      { step: 0, delay_hours: 24, channel: 'email', template: 'browse_reminder', discount: 0 },\n      { step: 1, delay_hours: 96, channel: 'email', template: 'browse_followup', discount: 5 }\n    ];\n    break;\n    \n  default: // standard_cart\n    // Standard: Balanced approach\n    schedule = [\n      { step: 0, delay_hours: 1, channel: 'email', template: 'cart_reminder_1', discount: input.routing.initial_discount_percent },\n      { step: 1, delay_hours: 24, channel: 'sms', template: 'cart_sms', discount: input.routing.initial_discount_percent },\n      { step: 2, delay_hours: 48, channel: 'email', template: 'cart_reminder_2', discount: 10 },\n      { step: 3, delay_hours: 72, channel: 'email', template: 'cart_final', discount: input.routing.max_discount_percent }\n    ];\n}\n\n// Adjust schedule based on urgency\nif (urgencyLevel === 'high') {\n  schedule = schedule.map(step => ({\n    ...step,\n    delay_hours: Math.max(step.delay_hours * 0.75, step.step === 0 ? 0 : 1)\n  }));\n} else if (urgencyLevel === 'low') {\n  schedule = schedule.map(step => ({\n    ...step,\n    delay_hours: step.delay_hours * 1.5\n  }));\n}\n\n// Filter schedule to only include available channels\nconst availableChannels = input.channels.available;\nconst filteredSchedule = schedule.map(step => {\n  if (!availableChannels.includes(step.channel)) {\n    // Fall back to email or skip\n    if (availableChannels.includes('email')) {\n      return { ...step, channel: 'email', template: step.template.replace('sms', 'email').replace('whatsapp', 'email') };\n    }\n    return null;\n  }\n  return step;\n}).filter(Boolean);\n\nreturn {\n  ...input,\n  schedule: {\n    steps: filteredSchedule,\n    total_steps: filteredSchedule.length,\n    total_duration_hours: filteredSchedule.length > 0 ? filteredSchedule[filteredSchedule.length - 1].delay_hours : 0,\n    expires_at: new Date(Date.now() + (input.routing.sequence_type === 'payment_failure' ? 14 : 7) * 24 * 60 * 60 * 1000).toISOString()\n  }\n};"
+      },
+      "id": "build-schedule",
+      "name": "Build Schedule",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1140, 300]
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "schema": "public",
+        "table": "recovery_cases",
+        "columnToMatchOn": "id",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "id": "={{ $json.case_id }}",
+            "sequence_type": "={{ $json.routing.sequence_type }}",
+            "sequence_schedule": "={{ JSON.stringify($json.schedule) }}",
+            "recovery_score": "={{ $json.recovery_score }}",
+            "score_factors": "={{ JSON.stringify({ confidence: $json.confidence, recommended_strategy: $json.recommended_strategy, objections_likely: $json.objections_likely, personalization_hints: $json.personalization_hints }) }}",
+            "current_discount_percent": "={{ $json.routing.initial_discount_percent }}",
+            "max_discount_allowed": "={{ $json.routing.max_discount_percent }}",
+            "expires_at": "={{ $json.schedule.expires_at }}",
+            "next_action_at": "={{ new Date(Date.now() + ($json.schedule.steps[0]?.delay_hours || 1) * 60 * 60 * 1000).toISOString() }}",
+            "metadata": "={{ JSON.stringify({ ai_routing: { channels: $json.channels, urgency: $json.urgency_level, strategy: $json.recommended_strategy }, routed_at: new Date().toISOString() }) }}"
+          }
+        },
+        "options": {}
+      },
+      "id": "update-case",
+      "name": "Update Case with Routing",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1360, 300],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "is-vip",
+              "leftValue": "={{ $('Build Schedule').item.json.routing.sequence_type }}",
+              "rightValue": "vip_cart",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-vip-alert",
+      "name": "Is VIP?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1580, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SLACK_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"blocks\": [\n    {\n      \"type\": \"header\",\n      \"text\": {\n        \"type\": \"plain_text\",\n        \"text\": \"🌟 VIP Cart Alert\",\n        \"emoji\": true\n      }\n    },\n    {\n      \"type\": \"section\",\n      \"fields\": [\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*Cart Value:*\\n{{ $('Build Schedule').item.json.cart_currency }} {{ $('Build Schedule').item.json.cart_value }}\"\n        },\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*Recovery Score:*\\n{{ $('Build Schedule').item.json.recovery_score }}/100\"\n        }\n      ]\n    },\n    {\n      \"type\": \"section\",\n      \"fields\": [\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*Customer Tier:*\\n{{ $('Build Schedule').item.json.customer_tier }}\"\n        },\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*Strategy:*\\n{{ $('Build Schedule').item.json.recommended_strategy }}\"\n        }\n      ]\n    },\n    {\n      \"type\": \"section\",\n      \"text\": {\n        \"type\": \"mrkdwn\",\n        \"text\": \"*Likely Objections:* {{ $('Build Schedule').item.json.objections_likely.join(', ') || 'None detected' }}\"\n      }\n    },\n    {\n      \"type\": \"context\",\n      \"elements\": [\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"Case ID: {{ $('Build Schedule').item.json.case_id }}\"\n        }\n      ]\n    }\n  ]\n}",
+        "options": {}
+      },
+      "id": "send-vip-alert",
+      "name": "Send VIP Slack Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1800, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build response with routing decision\nconst data = $('Build Schedule').item.json;\n\nreturn {\n  success: true,\n  case_id: data.case_id,\n  routing_decision: {\n    sequence_type: data.routing.sequence_type,\n    priority: data.routing.priority,\n    primary_channel: data.channels.primary,\n    initial_discount: data.routing.initial_discount_percent,\n    max_discount: data.routing.max_discount_percent,\n    total_steps: data.schedule.total_steps,\n    first_action_at: new Date(Date.now() + (data.schedule.steps[0]?.delay_hours || 1) * 60 * 60 * 1000).toISOString(),\n    expires_at: data.schedule.expires_at\n  },\n  ai_insights: {\n    recovery_score: data.recovery_score,\n    confidence: data.confidence,\n    strategy: data.recommended_strategy,\n    urgency: data.urgency_level,\n    objections_likely: data.objections_likely,\n    personalization_hints: data.personalization_hints\n  },\n  timestamp: new Date().toISOString()\n};"
+      },
+      "id": "build-response",
+      "name": "Build Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2020, 300]
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "mergeByFields": {
+          "values": []
+        },
+        "options": {}
+      },
+      "id": "merge-paths",
+      "name": "Merge Paths",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [2240, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "respond-webhook",
+      "name": "Respond to Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [2460, 300]
+    }
+  ],
+  "connections": {
+    "Route Case Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate Input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Input": {
+      "main": [
+        [
+          {
+            "node": "Determine Sequence",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Determine Sequence": {
+      "main": [
+        [
+          {
+            "node": "Determine Channels",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Determine Channels": {
+      "main": [
+        [
+          {
+            "node": "Build Schedule",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Schedule": {
+      "main": [
+        [
+          {
+            "node": "Update Case with Routing",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update Case with Routing": {
+      "main": [
+        [
+          {
+            "node": "Is VIP?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is VIP?": {
+      "main": [
+        [
+          {
+            "node": "Send VIP Slack Alert",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send VIP Slack Alert": {
+      "main": [
+        [
+          {
+            "node": "Build Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Response": {
+      "main": [
+        [
+          {
+            "node": "Merge Paths",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge Paths": {
+      "main": [
+        [
+          {
+            "node": "Respond to Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "Revenue Recovery Engine"
+    },
+    {
+      "name": "Phase 3"
+    },
+    {
+      "name": "AI"
+    },
+    {
+      "name": "Router"
+    }
+  ],
+  "triggerCount": 0,
+  "pinData": {},
+  "notes": "## AI Case Router\n\n### Purpose:\nRoutes recovery cases to appropriate sequences based on AI scoring results.\n\n### Routing Logic:\n\n**Sequence Types:**\n1. `vip_cart` - High-value customers or carts >= €500\n2. `aggressive_cart` - High score + aggressive strategy recommended\n3. `standard_cart` - Default for most cases\n4. `gentle_cart` - Low score or gentle strategy recommended\n5. `payment_failure` - Stripe payment failures\n6. `browse_abandonment` - Site exit without cart\n\n**Channel Prioritization:**\n- Respects customer opt-in preferences\n- Uses AI-recommended channel order\n- Falls back to email if preferred channel unavailable\n\n**Discount Ladder:**\n- VIP: Start 10%, max 20%\n- Aggressive: Start 5%, max 15%\n- Standard: Start 5%, max 15%\n- Gentle: Start 0%, max 10%\n- Payment: Start 0%, max 5%\n\n### Sequence Schedules:\n\n**VIP (4 steps, 48h):**\n1. 30min: Email (10% off)\n2. 4h: SMS\n3. 24h: WhatsApp (15% off)\n4. 48h: Final email (20% off)\n\n**Standard (4 steps, 72h):**\n1. 1h: Email (5% off)\n2. 24h: SMS\n3. 48h: Email (10% off)\n4. 72h: Final (15% off)\n\n**Gentle (2 steps, 72h):**\n1. 2h: Soft email (no discount)\n2. 72h: Helpful reminder (5% off)\n\n### API Endpoint:\n\n```\nPOST /webhook/route-case\nHeaders: Authorization: Bearer <auth-key>\n\nBody:\n{\n  \"case_id\": \"uuid\",\n  \"customer_id\": \"uuid\",\n  \"case_type\": \"abandoned_cart\",\n  \"ai_score\": {\n    \"recovery_score\": 75,\n    \"confidence\": \"high\",\n    \"recommended_strategy\": \"standard\",\n    \"recommended_channels\": [\"email\", \"sms\"],\n    \"recommended_discount\": 10,\n    \"urgency_level\": \"medium\",\n    \"objections_likely\": [\"price\"],\n    \"personalization_hints\": [\"mention free shipping\"]\n  },\n  \"cart_value\": 150,\n  \"cart_currency\": \"EUR\",\n  \"customer\": {\n    \"tier\": \"standard\",\n    \"email_opt_in\": true,\n    \"sms_opt_in\": true\n  }\n}\n```\n\n### Environment Variables:\n- SLACK_WEBHOOK_URL - For VIP alerts"
+}

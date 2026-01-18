@@ -1,0 +1,314 @@
+{
+  "name": "RRE-51-VIP-Alert",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "vip-alert",
+        "authentication": "headerAuth",
+        "options": {}
+      },
+      "id": "webhook-trigger",
+      "name": "VIP Alert Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [260, 300],
+      "webhookId": "vip-alert",
+      "notes": "Called for real-time VIP alerts (abandonment, recovery, escalation)"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse and validate alert data\nconst input = $input.first().json;\n\nif (!input.alert_type) throw new Error('Missing alert_type');\n\nconst alertTypes = {\n  'vip_abandonment': {\n    emoji: '🌟',\n    title: 'VIP Cart Abandoned',\n    color: '#FFB800',\n    urgency: 'high'\n  },\n  'vip_recovered': {\n    emoji: '💰',\n    title: 'VIP Recovery Success!',\n    color: '#36A64F',\n    urgency: 'info'\n  },\n  'vip_escalation': {\n    emoji: '🚨',\n    title: 'VIP Needs Attention',\n    color: '#FF0000',\n    urgency: 'critical'\n  },\n  'high_value_cart': {\n    emoji: '💎',\n    title: 'High-Value Cart Alert',\n    color: '#9B59B6',\n    urgency: 'high'\n  },\n  'vip_no_response': {\n    emoji: '⚠️',\n    title: 'VIP Not Responding',\n    color: '#E74C3C',\n    urgency: 'high'\n  },\n  'payment_failure_vip': {\n    emoji: '💳',\n    title: 'VIP Payment Failed',\n    color: '#E67E22',\n    urgency: 'critical'\n  }\n};\n\nconst alertConfig = alertTypes[input.alert_type] || {\n  emoji: '📢',\n  title: 'VIP Alert',\n  color: '#3498DB',\n  urgency: 'medium'\n};\n\nreturn {\n  alert_type: input.alert_type,\n  ...alertConfig,\n  \n  // Case info\n  case_id: input.case_id,\n  customer_id: input.customer_id,\n  \n  // Customer details\n  customer_name: input.customer_name || 'VIP Customer',\n  customer_email: input.customer_email,\n  customer_phone: input.customer_phone,\n  customer_tier: input.customer_tier || 'vip',\n  lifetime_value: input.lifetime_value || 0,\n  \n  // Cart/Value details\n  cart_value: input.cart_value || input.amount || 0,\n  cart_currency: input.cart_currency || 'EUR',\n  \n  // Additional context\n  message: input.message || '',\n  action_url: input.action_url || input.abandoned_url,\n  recovery_score: input.recovery_score,\n  \n  // Channel preferences\n  send_slack: input.send_slack !== false,\n  send_email: input.send_email === true,\n  email_recipients: input.email_recipients || [],\n  \n  timestamp: new Date().toISOString()\n};"
+      },
+      "id": "parse-alert",
+      "name": "Parse Alert",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "send-slack",
+              "leftValue": "={{ $json.send_slack }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-slack",
+      "name": "Send to Slack?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [700, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SLACK_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"attachments\": [\n    {\n      \"color\": \"{{ $json.color }}\",\n      \"blocks\": [\n        {\n          \"type\": \"header\",\n          \"text\": {\n            \"type\": \"plain_text\",\n            \"text\": \"{{ $json.emoji }} {{ $json.title }}\",\n            \"emoji\": true\n          }\n        },\n        {\n          \"type\": \"section\",\n          \"fields\": [\n            {\n              \"type\": \"mrkdwn\",\n              \"text\": \"*Customer:*\\n{{ $json.customer_name }}\"\n            },\n            {\n              \"type\": \"mrkdwn\",\n              \"text\": \"*Value:*\\n{{ $json.cart_currency }} {{ $json.cart_value }}\"\n            }\n          ]\n        },\n        {\n          \"type\": \"section\",\n          \"fields\": [\n            {\n              \"type\": \"mrkdwn\",\n              \"text\": \"*Tier:*\\n{{ $json.customer_tier }}\"\n            },\n            {\n              \"type\": \"mrkdwn\",\n              \"text\": \"*Lifetime Value:*\\n{{ $json.cart_currency }} {{ $json.lifetime_value }}\"\n            }\n          ]\n        },\n        {{ $json.message ? '{\"type\": \"section\", \"text\": {\"type\": \"mrkdwn\", \"text\": \"*Details:* ' + $json.message + '\"}},' : '' }}\n        {\n          \"type\": \"section\",\n          \"text\": {\n            \"type\": \"mrkdwn\",\n            \"text\": \"*Contact:* {{ $json.customer_email }}{{ $json.customer_phone ? ' | ' + $json.customer_phone : '' }}\"\n          }\n        },\n        {{ $json.action_url ? '{\"type\": \"actions\", \"elements\": [{\"type\": \"button\", \"text\": {\"type\": \"plain_text\", \"text\": \"View Details\", \"emoji\": true}, \"url\": \"' + $json.action_url + '\", \"style\": \"primary\"}]},' : '' }}\n        {\n          \"type\": \"context\",\n          \"elements\": [\n            {\n              \"type\": \"mrkdwn\",\n              \"text\": \"Case: {{ $json.case_id }} | {{ $json.timestamp }}\"\n            }\n          ]\n        }\n      ]\n    }\n  ]\n}",
+        "options": {}
+      },
+      "id": "send-slack-alert",
+      "name": "Send Slack Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [920, 200]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "send-email",
+              "leftValue": "={{ $('Parse Alert').item.json.send_email }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            },
+            {
+              "id": "has-recipients",
+              "leftValue": "={{ $('Parse Alert').item.json.email_recipients.length }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-email",
+      "name": "Send Email Alert?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [920, 400]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.resend.com/emails",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"from\": \"{{ $env.RESEND_FROM_EMAIL || 'alerts@yourdomain.com' }}\",\n  \"to\": {{ JSON.stringify($('Parse Alert').item.json.email_recipients) }},\n  \"subject\": \"{{ $('Parse Alert').item.json.emoji }} {{ $('Parse Alert').item.json.title }}: {{ $('Parse Alert').item.json.customer_name }} ({{ $('Parse Alert').item.json.cart_currency }}{{ $('Parse Alert').item.json.cart_value }})\",\n  \"html\": \"<h2>{{ $('Parse Alert').item.json.emoji }} {{ $('Parse Alert').item.json.title }}</h2><table style='border-collapse: collapse; width: 100%;'><tr><td style='padding: 8px; border: 1px solid #ddd;'><strong>Customer</strong></td><td style='padding: 8px; border: 1px solid #ddd;'>{{ $('Parse Alert').item.json.customer_name }}</td></tr><tr><td style='padding: 8px; border: 1px solid #ddd;'><strong>Email</strong></td><td style='padding: 8px; border: 1px solid #ddd;'>{{ $('Parse Alert').item.json.customer_email }}</td></tr><tr><td style='padding: 8px; border: 1px solid #ddd;'><strong>Cart Value</strong></td><td style='padding: 8px; border: 1px solid #ddd;'>{{ $('Parse Alert').item.json.cart_currency }} {{ $('Parse Alert').item.json.cart_value }}</td></tr><tr><td style='padding: 8px; border: 1px solid #ddd;'><strong>Customer Tier</strong></td><td style='padding: 8px; border: 1px solid #ddd;'>{{ $('Parse Alert').item.json.customer_tier }}</td></tr><tr><td style='padding: 8px; border: 1px solid #ddd;'><strong>Lifetime Value</strong></td><td style='padding: 8px; border: 1px solid #ddd;'>{{ $('Parse Alert').item.json.cart_currency }} {{ $('Parse Alert').item.json.lifetime_value }}</td></tr></table>{{ $('Parse Alert').item.json.message ? '<p><strong>Details:</strong> ' + $('Parse Alert').item.json.message + '</p>' : '' }}{{ $('Parse Alert').item.json.action_url ? '<p><a href=\\\"' + $('Parse Alert').item.json.action_url + '\\\" style=\\\"display: inline-block; padding: 10px 20px; background-color: #007bff; color: white; text-decoration: none; border-radius: 5px;\\\">View Details</a></p>' : '' }}<p style='color: #888; font-size: 12px;'>Case ID: {{ $('Parse Alert').item.json.case_id }}</p>\"\n}",
+        "options": {}
+      },
+      "id": "send-email-alert",
+      "name": "Send Email Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1140, 400],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "RESEND_CREDENTIALS_ID",
+          "name": "Resend API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "insert",
+        "schema": "public",
+        "table": "vip_alerts",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "case_id": "={{ $('Parse Alert').item.json.case_id }}",
+            "customer_id": "={{ $('Parse Alert').item.json.customer_id }}",
+            "alert_type": "={{ $('Parse Alert').item.json.alert_type }}",
+            "cart_value": "={{ $('Parse Alert').item.json.cart_value }}",
+            "cart_currency": "={{ $('Parse Alert').item.json.cart_currency }}",
+            "slack_sent": "={{ $('Send to Slack?').item.json.send_slack }}",
+            "email_sent": "={{ $('Parse Alert').item.json.send_email && $('Parse Alert').item.json.email_recipients.length > 0 }}",
+            "metadata": "={{ JSON.stringify({ customer_name: $('Parse Alert').item.json.customer_name, customer_tier: $('Parse Alert').item.json.customer_tier, message: $('Parse Alert').item.json.message }) }}"
+          }
+        },
+        "options": {}
+      },
+      "id": "log-alert",
+      "name": "Log Alert",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1360, 300],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build response\nconst alertData = $('Parse Alert').item.json;\n\nreturn {\n  success: true,\n  alert_type: alertData.alert_type,\n  case_id: alertData.case_id,\n  channels_notified: {\n    slack: alertData.send_slack,\n    email: alertData.send_email && alertData.email_recipients.length > 0\n  },\n  timestamp: alertData.timestamp\n};"
+      },
+      "id": "build-response",
+      "name": "Build Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1580, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "respond-webhook",
+      "name": "Respond to Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1800, 300]
+    }
+  ],
+  "connections": {
+    "VIP Alert Webhook": {
+      "main": [
+        [
+          {
+            "node": "Parse Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Alert": {
+      "main": [
+        [
+          {
+            "node": "Send to Slack?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send to Slack?": {
+      "main": [
+        [
+          {
+            "node": "Send Slack Alert",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send Email Alert?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Slack Alert": {
+      "main": [
+        [
+          {
+            "node": "Send Email Alert?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Email Alert?": {
+      "main": [
+        [
+          {
+            "node": "Send Email Alert",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Email Alert": {
+      "main": [
+        [
+          {
+            "node": "Log Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Alert": {
+      "main": [
+        [
+          {
+            "node": "Build Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Response": {
+      "main": [
+        [
+          {
+            "node": "Respond to Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "Revenue Recovery Engine"
+    },
+    {
+      "name": "Phase 4"
+    },
+    {
+      "name": "VIP"
+    },
+    {
+      "name": "Alerts"
+    }
+  ],
+  "triggerCount": 0,
+  "pinData": {},
+  "notes": "## VIP Alert System\n\n### Alert Types:\n\n| Type | When Triggered | Urgency |\n|------|----------------|--------|\n| `vip_abandonment` | VIP customer abandons cart | High |\n| `vip_recovered` | VIP recovery successful | Info |\n| `vip_escalation` | VIP needs human intervention | Critical |\n| `high_value_cart` | Cart >= €500 abandoned | High |\n| `vip_no_response` | VIP not engaging after 24h | High |\n| `payment_failure_vip` | VIP payment fails | Critical |\n\n### Channels:\n- **Slack**: Always on by default\n- **Email**: Optional, requires recipient list\n\n### API Endpoint:\n\n```\nPOST /webhook/vip-alert\nHeaders: Authorization: Bearer <auth-key>\n\nBody:\n{\n  \"alert_type\": \"vip_abandonment\",\n  \"case_id\": \"uuid\",\n  \"customer_id\": \"uuid\",\n  \"customer_name\": \"John Smith\",\n  \"customer_email\": \"john@example.com\",\n  \"customer_tier\": \"platinum\",\n  \"lifetime_value\": 5000,\n  \"cart_value\": 750,\n  \"cart_currency\": \"EUR\",\n  \"message\": \"High-value repeat customer\",\n  \"action_url\": \"https://admin.store.com/case/123\",\n  \"send_slack\": true,\n  \"send_email\": true,\n  \"email_recipients\": [\"sales@company.com\"]\n}\n```\n\n### Integration Points:\n\n1. **VIP Sequence** - Calls on abandonment\n2. **Conversion Tracker** - Calls on recovery\n3. **Chatbot** - Calls on escalation\n4. **Standard Sequence** - Calls when VIP not responding\n5. **Payment Trigger** - Calls on VIP payment failure"
+}

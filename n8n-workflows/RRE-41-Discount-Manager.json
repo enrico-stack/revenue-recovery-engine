@@ -1,0 +1,474 @@
+{
+  "name": "RRE-41-Discount-Manager",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "create-discount",
+        "authentication": "headerAuth",
+        "options": {
+          "responseMode": "responseNode"
+        }
+      },
+      "id": "webhook-trigger",
+      "name": "Create Discount Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [260, 300],
+      "webhookId": "create-discount"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Validate and prepare discount request\nconst input = $input.first().json;\n\n// Required fields\nif (!input.case_id) throw new Error('Missing case_id');\nif (!input.discount_percent && !input.discount_amount) {\n  throw new Error('Missing discount_percent or discount_amount');\n}\n\n// Generate unique code if not provided\nconst generateCode = () => {\n  const prefix = 'RR';\n  const timestamp = Date.now().toString(36).toUpperCase();\n  const random = Math.random().toString(36).substring(2, 6).toUpperCase();\n  return `${prefix}${timestamp}${random}`;\n};\n\nreturn {\n  case_id: input.case_id,\n  customer_id: input.customer_id,\n  \n  // Discount details\n  code: input.code || generateCode(),\n  discount_type: input.discount_type || 'percentage', // 'percentage', 'fixed', 'free_shipping'\n  discount_value: input.discount_percent || input.discount_amount,\n  \n  // Conditions\n  minimum_order_value: input.minimum_order_value || null,\n  max_uses: input.max_uses || 1,\n  single_use_per_customer: input.single_use_per_customer !== false,\n  \n  // Validity\n  valid_days: input.valid_days || 7,\n  \n  // Platforms to sync to\n  sync_shopify: input.sync_shopify !== false,\n  sync_woocommerce: input.sync_woocommerce !== false,\n  \n  // Customer email for targeting (optional)\n  customer_email: input.customer_email\n};"
+      },
+      "id": "validate-input",
+      "name": "Validate Input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT public.generate_discount_code(\n  '{{ $json.case_id }}'::UUID,\n  {{ $json.discount_value }},\n  '{{ $json.sync_shopify && $json.sync_woocommerce ? 'both' : ($json.sync_shopify ? 'shopify' : 'woocommerce') }}',\n  {{ $json.valid_days }}\n) as result",
+        "options": {}
+      },
+      "id": "create-db-record",
+      "name": "Create DB Record",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [700, 300],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Prepare for platform sync\nconst input = $('Validate Input').item.json;\nconst dbResult = $input.first().json.result;\n\nif (!dbResult.success) {\n  throw new Error(dbResult.error || 'Failed to create discount code');\n}\n\nreturn {\n  ...input,\n  discount_id: dbResult.discount_id,\n  code: dbResult.code,\n  valid_until: dbResult.valid_until\n};"
+      },
+      "id": "prepare-sync",
+      "name": "Prepare for Sync",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [920, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "sync-shopify",
+              "leftValue": "={{ $json.sync_shopify }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "should-sync-shopify",
+      "name": "Sync to Shopify?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1140, 200]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://{{ $env.SHOPIFY_STORE_DOMAIN }}/admin/api/2024-01/price_rules.json",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"price_rule\": {\n    \"title\": \"{{ $json.code }}\",\n    \"target_type\": \"line_item\",\n    \"target_selection\": \"all\",\n    \"allocation_method\": \"across\",\n    \"value_type\": \"{{ $json.discount_type === 'percentage' ? 'percentage' : 'fixed_amount' }}\",\n    \"value\": \"-{{ $json.discount_value }}\",\n    \"customer_selection\": \"all\",\n    \"starts_at\": \"{{ new Date().toISOString() }}\",\n    \"ends_at\": \"{{ $json.valid_until }}\",\n    \"usage_limit\": {{ $json.max_uses }},\n    \"once_per_customer\": {{ $json.single_use_per_customer }}\n  }\n}",
+        "options": {}
+      },
+      "id": "create-shopify-price-rule",
+      "name": "Create Shopify Price Rule",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1360, 100],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "SHOPIFY_ADMIN_API_ID",
+          "name": "Shopify Admin API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://{{ $env.SHOPIFY_STORE_DOMAIN }}/admin/api/2024-01/price_rules/{{ $json.price_rule.id }}/discount_codes.json",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"discount_code\": {\n    \"code\": \"{{ $('Prepare for Sync').item.json.code }}\"\n  }\n}",
+        "options": {}
+      },
+      "id": "create-shopify-discount-code",
+      "name": "Create Shopify Discount Code",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1580, 100],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "SHOPIFY_ADMIN_API_ID",
+          "name": "Shopify Admin API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "sync-woo",
+              "leftValue": "={{ $('Prepare for Sync').item.json.sync_woocommerce }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "should-sync-woocommerce",
+      "name": "Sync to WooCommerce?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1140, 400]
+    },
+    {
+      "parameters": {
+        "resource": "coupon",
+        "code": "={{ $('Prepare for Sync').item.json.code }}",
+        "discountType": "={{ $('Prepare for Sync').item.json.discount_type === 'percentage' ? 'percent' : 'fixed_cart' }}",
+        "amount": "={{ $('Prepare for Sync').item.json.discount_value }}",
+        "additionalFields": {
+          "date_expires": "={{ $('Prepare for Sync').item.json.valid_until }}",
+          "usage_limit": "={{ $('Prepare for Sync').item.json.max_uses }}",
+          "usage_limit_per_user": "={{ $('Prepare for Sync').item.json.single_use_per_customer ? 1 : 0 }}",
+          "minimum_amount": "={{ $('Prepare for Sync').item.json.minimum_order_value || '' }}",
+          "individual_use": true
+        }
+      },
+      "id": "create-woocommerce-coupon",
+      "name": "Create WooCommerce Coupon",
+      "type": "n8n-nodes-base.wooCommerce",
+      "typeVersion": 1,
+      "position": [1360, 400],
+      "credentials": {
+        "wooCommerceApi": {
+          "id": "WOOCOMMERCE_CREDENTIALS_ID",
+          "name": "WooCommerce API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "schema": "public",
+        "table": "discount_codes",
+        "columnToMatchOn": "id",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "id": "={{ $('Prepare for Sync').item.json.discount_id }}",
+            "shopify_price_rule_id": "={{ $('Create Shopify Price Rule').item.json?.price_rule?.id || null }}",
+            "synced_at": "={{ new Date().toISOString() }}"
+          }
+        },
+        "options": {}
+      },
+      "id": "update-shopify-sync",
+      "name": "Update Shopify Sync",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1800, 100],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "schema": "public",
+        "table": "discount_codes",
+        "columnToMatchOn": "id",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "id": "={{ $('Prepare for Sync').item.json.discount_id }}",
+            "woocommerce_coupon_id": "={{ $json.id || null }}",
+            "synced_at": "={{ new Date().toISOString() }}"
+          }
+        },
+        "options": {}
+      },
+      "id": "update-woocommerce-sync",
+      "name": "Update WooCommerce Sync",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1580, 400],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {},
+      "id": "merge-results",
+      "name": "Merge Results",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [2020, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"success\": true,\n  \"discount_id\": \"{{ $('Prepare for Sync').item.json.discount_id }}\",\n  \"code\": \"{{ $('Prepare for Sync').item.json.code }}\",\n  \"discount_type\": \"{{ $('Prepare for Sync').item.json.discount_type }}\",\n  \"discount_value\": {{ $('Prepare for Sync').item.json.discount_value }},\n  \"valid_until\": \"{{ $('Prepare for Sync').item.json.valid_until }}\",\n  \"synced_to\": {\n    \"shopify\": {{ $('Prepare for Sync').item.json.sync_shopify }},\n    \"woocommerce\": {{ $('Prepare for Sync').item.json.sync_woocommerce }}\n  }\n}",
+        "options": {}
+      },
+      "id": "respond-success",
+      "name": "Respond Success",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [2240, 300]
+    },
+    {
+      "parameters": {},
+      "id": "skip-shopify",
+      "name": "Skip Shopify",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [1360, 200]
+    },
+    {
+      "parameters": {},
+      "id": "skip-woocommerce",
+      "name": "Skip WooCommerce",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [1360, 500]
+    }
+  ],
+  "connections": {
+    "Create Discount Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate Input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Input": {
+      "main": [
+        [
+          {
+            "node": "Create DB Record",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create DB Record": {
+      "main": [
+        [
+          {
+            "node": "Prepare for Sync",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare for Sync": {
+      "main": [
+        [
+          {
+            "node": "Sync to Shopify?",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Sync to WooCommerce?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sync to Shopify?": {
+      "main": [
+        [
+          {
+            "node": "Create Shopify Price Rule",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Skip Shopify",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Shopify Price Rule": {
+      "main": [
+        [
+          {
+            "node": "Create Shopify Discount Code",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Shopify Discount Code": {
+      "main": [
+        [
+          {
+            "node": "Update Shopify Sync",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update Shopify Sync": {
+      "main": [
+        [
+          {
+            "node": "Merge Results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Skip Shopify": {
+      "main": [
+        [
+          {
+            "node": "Merge Results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sync to WooCommerce?": {
+      "main": [
+        [
+          {
+            "node": "Create WooCommerce Coupon",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Skip WooCommerce",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create WooCommerce Coupon": {
+      "main": [
+        [
+          {
+            "node": "Update WooCommerce Sync",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update WooCommerce Sync": {
+      "main": [
+        [
+          {
+            "node": "Merge Results",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Skip WooCommerce": {
+      "main": [
+        [
+          {
+            "node": "Merge Results",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge Results": {
+      "main": [
+        [
+          {
+            "node": "Respond Success",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "Revenue Recovery Engine"
+    },
+    {
+      "name": "Phase 2"
+    },
+    {
+      "name": "Discount"
+    }
+  ],
+  "triggerCount": 0,
+  "pinData": {},
+  "notes": "## Discount Manager Workflow\n\n### Purpose:\nCreates discount codes and syncs them to Shopify and/or WooCommerce platforms.\n\n### Setup Instructions:\n\n1. **Shopify Setup:**\n   - Create a private app or use Shopify Admin API credentials\n   - Required scopes: `write_price_rules`, `write_discounts`\n   - Set `SHOPIFY_STORE_DOMAIN` environment variable (e.g., `mystore.myshopify.com`)\n\n2. **WooCommerce Setup:**\n   - Generate REST API keys with read/write permissions\n   - Configure WooCommerce API credentials in n8n\n\n### Discount Types Supported:\n- `percentage` - Percentage off (e.g., 10% off)\n- `fixed` - Fixed amount off (e.g., €10 off)\n- `free_shipping` - Free shipping\n\n### Request Payload:\n```json\n{\n  \"case_id\": \"uuid\",\n  \"customer_id\": \"uuid\",\n  \"discount_percent\": 10,\n  \"discount_type\": \"percentage\",\n  \"minimum_order_value\": 50,\n  \"max_uses\": 1,\n  \"valid_days\": 7,\n  \"sync_shopify\": true,\n  \"sync_woocommerce\": true,\n  \"customer_email\": \"customer@example.com\"\n}\n```\n\n### Response:\n```json\n{\n  \"success\": true,\n  \"discount_id\": \"uuid\",\n  \"code\": \"RR1A2B3C4D\",\n  \"discount_type\": \"percentage\",\n  \"discount_value\": 10,\n  \"valid_until\": \"2024-01-20T00:00:00Z\",\n  \"synced_to\": {\n    \"shopify\": true,\n    \"woocommerce\": true\n  }\n}\n```\n\n### Code Format:\nGenerated codes follow the pattern: `RR` + timestamp (base36) + random (4 chars)\nExample: `RRLQ3X5M7K2P`"
+}

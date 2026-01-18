@@ -1,0 +1,572 @@
+{
+  "name": "RRE-20-Sequence-Standard-Cart",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 5
+            }
+          ]
+        }
+      },
+      "id": "schedule-trigger",
+      "name": "Run Every 5 Minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [260, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM public.get_pending_recovery_actions(50)",
+        "options": {}
+      },
+      "id": "get-pending-actions",
+      "name": "Get Pending Actions",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [480, 300],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "has-cases",
+              "leftValue": "={{ $json.length || $input.all().length }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "has-pending-cases",
+      "name": "Has Pending Cases?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [700, 300]
+    },
+    {
+      "parameters": {
+        "batchSize": 1,
+        "options": {}
+      },
+      "id": "loop-cases",
+      "name": "Process Each Case",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [920, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Determine action based on sequence type and current step\nconst caseData = $input.first().json;\n\n// Standard sequence timing and actions\nconst standardSequence = [\n  { step: 0, delay_hours: 0, action: 'email', template: 'reminder_1', discount: 5 },\n  { step: 1, delay_hours: 24, action: 'email', template: 'reminder_2', discount: 10 },\n  { step: 2, delay_hours: 48, action: 'email', template: 'final_chance', discount: 15 },\n  { step: 3, delay_hours: 72, action: 'expire', template: null, discount: 0 }\n];\n\n// VIP sequence (faster, more aggressive)\nconst vipSequence = [\n  { step: 0, delay_hours: 0, action: 'email+sms', template: 'vip_reminder_1', discount: 10 },\n  { step: 1, delay_hours: 4, action: 'slack_alert', template: null, discount: 0 },\n  { step: 2, delay_hours: 24, action: 'whatsapp', template: 'vip_reminder_2', discount: 15 },\n  { step: 3, delay_hours: 48, action: 'email', template: 'vip_final', discount: 20 },\n  { step: 4, delay_hours: 72, action: 'expire', template: null, discount: 0 }\n];\n\n// Payment failure sequence\nconst paymentSequence = [\n  { step: 0, delay_hours: 0, action: 'email', template: 'payment_failed', discount: 0 },\n  { step: 1, delay_hours: 24, action: 'sms', template: 'payment_reminder', discount: 0 },\n  { step: 2, delay_hours: 72, action: 'email', template: 'payment_final', discount: 5 },\n  { step: 3, delay_hours: 96, action: 'expire', template: null, discount: 0 }\n];\n\n// Select sequence based on type\nlet sequence;\nswitch (caseData.sequence_type) {\n  case 'vip':\n    sequence = vipSequence;\n    break;\n  case 'payment_failure':\n    sequence = paymentSequence;\n    break;\n  default:\n    sequence = standardSequence;\n}\n\nconst currentStep = caseData.current_step || 0;\nconst stepConfig = sequence[currentStep] || sequence[sequence.length - 1];\nconst nextStepConfig = sequence[currentStep + 1];\n\n// Calculate next action time\nlet nextActionAt = null;\nif (nextStepConfig && stepConfig.action !== 'expire') {\n  nextActionAt = new Date();\n  nextActionAt.setHours(nextActionAt.getHours() + nextStepConfig.delay_hours);\n}\n\nreturn {\n  case_id: caseData.case_id,\n  customer_id: caseData.customer_id,\n  customer_email: caseData.customer_email,\n  customer_phone: caseData.customer_phone,\n  customer_name: caseData.customer_first_name || 'Customer',\n  \n  sequence_type: caseData.sequence_type,\n  current_step: currentStep,\n  \n  // Action details\n  action: stepConfig.action,\n  template_type: stepConfig.template,\n  discount_percent: stepConfig.discount,\n  \n  // Cart data\n  cart_value: parseFloat(caseData.cart_value) || 0,\n  cart_data: caseData.cart_data,\n  recovery_score: parseFloat(caseData.recovery_score) || 50,\n  \n  // Channel availability\n  email_opt_in: caseData.email_opt_in,\n  sms_opt_in: caseData.sms_opt_in,\n  whatsapp_opt_in: caseData.whatsapp_opt_in,\n  \n  // Next step\n  next_action_at: nextActionAt ? nextActionAt.toISOString() : null,\n  should_expire: stepConfig.action === 'expire',\n  \n  // Original case type\n  case_type: caseData.case_type\n};"
+      },
+      "id": "determine-action",
+      "name": "Determine Action",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1140, 200]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "should-expire",
+              "leftValue": "={{ $json.should_expire }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "notEquals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "should-continue",
+      "name": "Should Continue?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1360, 200]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "email",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "email"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "sms",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "sms"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "email+sms",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "email_sms"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "whatsapp",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "whatsapp"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "slack_alert",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "slack"
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra"
+        }
+      },
+      "id": "route-by-action",
+      "name": "Route by Action",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3,
+      "position": [1580, 100]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT public.generate_discount_code(\n  '{{ $json.case_id }}'::UUID,\n  {{ $json.discount_percent }},\n  'both',\n  7\n) as result",
+        "options": {}
+      },
+      "id": "generate-discount-email",
+      "name": "Generate Discount Code",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1800, 0],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.N8N_WEBHOOK_BASE_URL }}/webhook/send-recovery-email",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"case_id\": \"{{ $('Determine Action').item.json.case_id }}\",\n  \"customer_id\": \"{{ $('Determine Action').item.json.customer_id }}\",\n  \"customer_email\": \"{{ $('Determine Action').item.json.customer_email }}\",\n  \"customer_name\": \"{{ $('Determine Action').item.json.customer_name }}\",\n  \"template_type\": \"{{ $('Determine Action').item.json.template_type }}\",\n  \"cart_value\": {{ $('Determine Action').item.json.cart_value }},\n  \"cart_currency\": \"EUR\",\n  \"cart_items\": {{ JSON.stringify($('Determine Action').item.json.cart_data?.items || []) }},\n  \"abandoned_url\": \"{{ $('Determine Action').item.json.cart_data?.abandoned_url || '' }}\",\n  \"discount_code\": \"{{ $json.result?.code || '' }}\",\n  \"discount_percent\": {{ $('Determine Action').item.json.discount_percent }},\n  \"sequence_step\": {{ $('Determine Action').item.json.current_step }}\n}",
+        "options": {}
+      },
+      "id": "send-email",
+      "name": "Send Email",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2020, 0],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "N8N_INTERNAL_AUTH_ID",
+          "name": "n8n Internal Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "schema": "public",
+        "table": "recovery_cases",
+        "columnToMatchOn": "id",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "id": "={{ $('Determine Action').item.json.case_id }}",
+            "current_step": "={{ $('Determine Action').item.json.current_step + 1 }}",
+            "next_action_at": "={{ $('Determine Action').item.json.next_action_at }}",
+            "current_discount_percent": "={{ $('Determine Action').item.json.discount_percent }}"
+          }
+        },
+        "options": {}
+      },
+      "id": "update-case-progress",
+      "name": "Update Case Progress",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2240, 100],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "schema": "public",
+        "table": "recovery_cases",
+        "columnToMatchOn": "id",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "id": "={{ $json.case_id }}",
+            "status": "expired"
+          }
+        },
+        "options": {}
+      },
+      "id": "expire-case",
+      "name": "Expire Case",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1580, 400],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {},
+      "id": "done",
+      "name": "Done",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [2460, 200]
+    },
+    {
+      "parameters": {},
+      "id": "no-pending",
+      "name": "No Pending Cases",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [920, 400]
+    },
+    {
+      "parameters": {
+        "content": "### SMS Channel (Phase 2)\nSMS sending via Twilio will be added in Phase 2",
+        "height": 100,
+        "width": 200,
+        "color": 6
+      },
+      "id": "sms-placeholder",
+      "name": "SMS Placeholder",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [1800, 120]
+    },
+    {
+      "parameters": {
+        "content": "### WhatsApp Channel (Phase 2)\nWhatsApp sending via Twilio will be added in Phase 2",
+        "height": 100,
+        "width": 200,
+        "color": 6
+      },
+      "id": "whatsapp-placeholder",
+      "name": "WhatsApp Placeholder",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [1800, 240]
+    },
+    {
+      "parameters": {
+        "content": "### Slack VIP Alert (Phase 4)\nSlack alerts for VIP carts will be added in Phase 4",
+        "height": 100,
+        "width": 200,
+        "color": 6
+      },
+      "id": "slack-placeholder",
+      "name": "Slack Placeholder",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [1800, 360]
+    }
+  ],
+  "connections": {
+    "Run Every 5 Minutes": {
+      "main": [
+        [
+          {
+            "node": "Get Pending Actions",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Pending Actions": {
+      "main": [
+        [
+          {
+            "node": "Has Pending Cases?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Pending Cases?": {
+      "main": [
+        [
+          {
+            "node": "Process Each Case",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "No Pending Cases",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Process Each Case": {
+      "main": [
+        [
+          {
+            "node": "Determine Action",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Done",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Determine Action": {
+      "main": [
+        [
+          {
+            "node": "Should Continue?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Should Continue?": {
+      "main": [
+        [
+          {
+            "node": "Route by Action",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Expire Case",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route by Action": {
+      "main": [
+        [
+          {
+            "node": "Generate Discount Code",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [],
+        [
+          {
+            "node": "Generate Discount Code",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [],
+        [],
+        []
+      ]
+    },
+    "Generate Discount Code": {
+      "main": [
+        [
+          {
+            "node": "Send Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Email": {
+      "main": [
+        [
+          {
+            "node": "Update Case Progress",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update Case Progress": {
+      "main": [
+        [
+          {
+            "node": "Process Each Case",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Expire Case": {
+      "main": [
+        [
+          {
+            "node": "Process Each Case",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "Revenue Recovery Engine"
+    },
+    {
+      "name": "Phase 1"
+    },
+    {
+      "name": "Sequence"
+    }
+  ],
+  "triggerCount": 1,
+  "pinData": {},
+  "notes": "## Standard Cart Recovery Sequence\n\n### How it Works:\n1. Runs every 5 minutes via schedule\n2. Queries for recovery cases where next_action_at <= now\n3. Processes each case based on sequence type and current step\n4. Sends appropriate communication (email, SMS, etc.)\n5. Updates case progress and schedules next action\n\n### Standard Sequence:\n- Step 0 (0h): Email reminder + 5% off\n- Step 1 (24h): Email reminder + 10% off\n- Step 2 (48h): Final chance email + 15% off\n- Step 3 (72h): Expire case\n\n### VIP Sequence:\n- Step 0 (0h): Email + SMS + 10% off\n- Step 1 (4h): Slack alert for human follow-up\n- Step 2 (24h): WhatsApp + 15% off\n- Step 3 (48h): Final email + 20% off\n- Step 4 (72h): Expire case\n\n### Payment Failure Sequence:\n- Step 0 (0h): Payment failed email\n- Step 1 (24h): SMS reminder\n- Step 2 (72h): Final email + 5% off\n- Step 3 (96h): Expire case"
+}

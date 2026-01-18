@@ -1,0 +1,314 @@
+{
+  "name": "RRE-03-Stripe-Payment-Trigger",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "stripe-webhook",
+        "authentication": "none",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "id": "stripe-webhook",
+      "name": "Stripe Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [260, 300],
+      "webhookId": "stripe-webhook",
+      "notes": "Receives payment_intent.payment_failed and invoice.payment_failed events"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Verify Stripe webhook signature\nconst crypto = require('crypto');\n\nconst webhookSecret = $env.STRIPE_WEBHOOK_SECRET;\nconst signature = $input.first().headers['stripe-signature'];\nconst payload = JSON.stringify($input.first().body);\n\nif (webhookSecret && signature) {\n  const elements = signature.split(',').reduce((acc, el) => {\n    const [key, value] = el.split('=');\n    acc[key] = value;\n    return acc;\n  }, {});\n  \n  const signedPayload = `${elements.t}.${payload}`;\n  const expectedSignature = crypto\n    .createHmac('sha256', webhookSecret)\n    .update(signedPayload)\n    .digest('hex');\n  \n  if (expectedSignature !== elements.v1) {\n    throw new Error('Invalid Stripe webhook signature');\n  }\n}\n\nconst event = $input.first().body;\n\n// Only process payment failure events\nconst validEvents = [\n  'payment_intent.payment_failed',\n  'invoice.payment_failed',\n  'charge.failed'\n];\n\nif (!validEvents.includes(event.type)) {\n  return { skip: true, reason: `Event type ${event.type} not handled` };\n}\n\nreturn {\n  skip: false,\n  event_id: event.id,\n  event_type: event.type,\n  data: event.data.object,\n  created: event.created\n};"
+      },
+      "id": "verify-and-parse",
+      "name": "Verify & Parse Event",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "should-process",
+              "leftValue": "={{ $json.skip }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "notEquals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "should-process",
+      "name": "Should Process?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [700, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extract payment failure details based on event type\nconst input = $input.first().json;\nconst data = input.data;\n\nlet failureDetails = {};\n\nswitch (input.event_type) {\n  case 'payment_intent.payment_failed':\n    failureDetails = {\n      failure_type: 'payment_intent',\n      payment_intent_id: data.id,\n      amount: data.amount / 100, // Convert from cents\n      currency: data.currency?.toUpperCase() || 'EUR',\n      customer_id: data.customer,\n      email: data.receipt_email || data.metadata?.email,\n      failure_code: data.last_payment_error?.code,\n      failure_message: data.last_payment_error?.message,\n      decline_code: data.last_payment_error?.decline_code,\n      payment_method_type: data.last_payment_error?.payment_method?.type,\n      invoice_id: data.invoice,\n      metadata: data.metadata || {}\n    };\n    break;\n    \n  case 'invoice.payment_failed':\n    failureDetails = {\n      failure_type: 'invoice',\n      invoice_id: data.id,\n      invoice_number: data.number,\n      amount: data.amount_due / 100,\n      currency: data.currency?.toUpperCase() || 'EUR',\n      customer_id: data.customer,\n      email: data.customer_email,\n      failure_code: data.last_finalization_error?.code,\n      failure_message: data.last_finalization_error?.message,\n      subscription_id: data.subscription,\n      attempt_count: data.attempt_count,\n      next_attempt: data.next_payment_attempt,\n      hosted_invoice_url: data.hosted_invoice_url,\n      metadata: data.metadata || {}\n    };\n    break;\n    \n  case 'charge.failed':\n    failureDetails = {\n      failure_type: 'charge',\n      charge_id: data.id,\n      amount: data.amount / 100,\n      currency: data.currency?.toUpperCase() || 'EUR',\n      customer_id: data.customer,\n      email: data.receipt_email || data.billing_details?.email,\n      failure_code: data.failure_code,\n      failure_message: data.failure_message,\n      payment_method_type: data.payment_method_details?.type,\n      metadata: data.metadata || {}\n    };\n    break;\n}\n\n// Determine if this is a recoverable failure\nconst recoverableCodes = [\n  'card_declined',\n  'insufficient_funds',\n  'expired_card',\n  'incorrect_cvc',\n  'processing_error',\n  'authentication_required'\n];\n\nconst isRecoverable = recoverableCodes.includes(failureDetails.failure_code) ||\n                      recoverableCodes.includes(failureDetails.decline_code);\n\n// Get friendly failure reason\nconst failureReasons = {\n  'card_declined': 'Your card was declined',\n  'insufficient_funds': 'Insufficient funds on your card',\n  'expired_card': 'Your card has expired',\n  'incorrect_cvc': 'The security code was incorrect',\n  'processing_error': 'There was a processing error',\n  'authentication_required': 'Additional authentication is required'\n};\n\nconst friendlyReason = failureReasons[failureDetails.failure_code] ||\n                       failureReasons[failureDetails.decline_code] ||\n                       failureDetails.failure_message ||\n                       'There was an issue with your payment';\n\nreturn {\n  ...failureDetails,\n  event_id: input.event_id,\n  is_recoverable: isRecoverable,\n  friendly_reason: friendlyReason,\n  source_event_id: failureDetails.payment_intent_id || failureDetails.invoice_id || failureDetails.charge_id,\n  update_payment_url: failureDetails.hosted_invoice_url || null\n};"
+      },
+      "id": "extract-failure-details",
+      "name": "Extract Failure Details",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [920, 200]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "is-recoverable",
+              "leftValue": "={{ $json.is_recoverable }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            },
+            {
+              "id": "has-email",
+              "leftValue": "={{ $json.email }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "isNotEmpty"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "is-recoverable",
+      "name": "Is Recoverable?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1140, 200]
+    },
+    {
+      "parameters": {
+        "url": "https://api.stripe.com/v1/customers/{{ $json.customer_id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {}
+      },
+      "id": "get-stripe-customer",
+      "name": "Get Stripe Customer",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1360, 100],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "STRIPE_API_KEY_ID",
+          "name": "Stripe API Key"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Prepare orchestrator payload\nconst failureData = $('Extract Failure Details').item.json;\nconst customer = $input.first().json;\n\nreturn {\n  event_type: 'payment_failure',\n  source_platform: 'stripe',\n  source_event_id: failureData.source_event_id,\n  \n  // Customer data\n  email: failureData.email || customer.email,\n  phone: customer.phone,\n  first_name: customer.name?.split(' ')[0],\n  last_name: customer.name?.split(' ').slice(1).join(' '),\n  stripe_customer_id: failureData.customer_id,\n  \n  // Payment data (stored as cart_data for consistency)\n  cart_value: failureData.amount,\n  cart_currency: failureData.currency,\n  cart_data: {\n    failure_type: failureData.failure_type,\n    failure_code: failureData.failure_code,\n    failure_message: failureData.failure_message,\n    friendly_reason: failureData.friendly_reason,\n    payment_intent_id: failureData.payment_intent_id,\n    invoice_id: failureData.invoice_id,\n    subscription_id: failureData.subscription_id,\n    attempt_count: failureData.attempt_count,\n    update_payment_url: failureData.update_payment_url\n  },\n  \n  // Recovery URL (for updating payment method)\n  abandoned_url: failureData.update_payment_url || \n                 `https://billing.stripe.com/p/login/${$env.STRIPE_CUSTOMER_PORTAL_ID}`,\n  \n  // Metadata\n  metadata: {\n    stripe_event_id: failureData.event_id,\n    is_subscription: !!failureData.subscription_id,\n    next_retry: failureData.next_attempt\n  }\n};"
+      },
+      "id": "prepare-orchestrator-payload",
+      "name": "Prepare Orchestrator Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1580, 100]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.N8N_WEBHOOK_BASE_URL }}/webhook/recovery-orchestrator",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "call-orchestrator",
+      "name": "Call Orchestrator",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1800, 100],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "N8N_INTERNAL_AUTH_ID",
+          "name": "n8n Internal Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Log the result\nconst result = $input.first().json;\nconst failureData = $('Extract Failure Details').item.json;\n\nreturn {\n  status: result.success ? 'recovery_initiated' : 'recovery_skipped',\n  event_id: failureData.event_id,\n  failure_type: failureData.failure_type,\n  amount: failureData.amount,\n  currency: failureData.currency,\n  email: failureData.email,\n  failure_code: failureData.failure_code,\n  orchestrator_response: result,\n  timestamp: new Date().toISOString()\n};"
+      },
+      "id": "log-result",
+      "name": "Log Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2020, 100]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Log non-recoverable failure\nconst failureData = $input.first().json;\n\nreturn {\n  status: 'not_recoverable',\n  event_id: failureData.event_id,\n  failure_type: failureData.failure_type,\n  amount: failureData.amount,\n  failure_code: failureData.failure_code,\n  reason: !failureData.is_recoverable ? 'Failure type not recoverable' : 'Missing email address',\n  timestamp: new Date().toISOString()\n};"
+      },
+      "id": "log-not-recoverable",
+      "name": "Log Not Recoverable",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1360, 300]
+    },
+    {
+      "parameters": {},
+      "id": "skip-event",
+      "name": "Skip Event",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [920, 400]
+    }
+  ],
+  "connections": {
+    "Stripe Webhook": {
+      "main": [
+        [
+          {
+            "node": "Verify & Parse Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify & Parse Event": {
+      "main": [
+        [
+          {
+            "node": "Should Process?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Should Process?": {
+      "main": [
+        [
+          {
+            "node": "Extract Failure Details",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Skip Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Failure Details": {
+      "main": [
+        [
+          {
+            "node": "Is Recoverable?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Recoverable?": {
+      "main": [
+        [
+          {
+            "node": "Get Stripe Customer",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Not Recoverable",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Stripe Customer": {
+      "main": [
+        [
+          {
+            "node": "Prepare Orchestrator Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Orchestrator Payload": {
+      "main": [
+        [
+          {
+            "node": "Call Orchestrator",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Call Orchestrator": {
+      "main": [
+        [
+          {
+            "node": "Log Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "Revenue Recovery Engine"
+    },
+    {
+      "name": "Phase 2"
+    },
+    {
+      "name": "Trigger"
+    },
+    {
+      "name": "Stripe"
+    }
+  ],
+  "triggerCount": 0,
+  "pinData": {},
+  "notes": "## Stripe Payment Failure Trigger\n\n### Setup Instructions:\n\n1. **Stripe Dashboard Setup:**\n   - Go to Developers > Webhooks\n   - Add endpoint: `{your-n8n-url}/webhook/stripe-webhook`\n   - Select events:\n     - `payment_intent.payment_failed`\n     - `invoice.payment_failed`\n     - `charge.failed`\n   - Copy the webhook signing secret\n\n2. **Environment Variables:**\n   - `STRIPE_WEBHOOK_SECRET`: Your webhook signing secret\n   - `STRIPE_CUSTOMER_PORTAL_ID`: Your Stripe customer portal ID (optional)\n\n3. **Credentials:**\n   - Create HTTP Header Auth credential for Stripe API:\n     - Header Name: `Authorization`\n     - Header Value: `Bearer sk_live_xxx` or `Bearer sk_test_xxx`\n\n### Handled Events:\n- `payment_intent.payment_failed` - One-time payments\n- `invoice.payment_failed` - Subscription/recurring payments\n- `charge.failed` - Direct charge failures\n\n### Recoverable Failure Codes:\n- card_declined\n- insufficient_funds\n- expired_card\n- incorrect_cvc\n- processing_error\n- authentication_required\n\n### Flow:\n1. Receives Stripe webhook\n2. Verifies signature\n3. Extracts failure details\n4. Checks if recoverable\n5. Fetches customer details from Stripe\n6. Calls Central Orchestrator with payment_failure type"
+}

@@ -1,0 +1,342 @@
+{
+  "name": "RRE-40-Conversion-Tracker",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "shopify-order-created",
+        "authentication": "none",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "id": "shopify-order-webhook",
+      "name": "Shopify Order Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [260, 200],
+      "webhookId": "shopify-order-created"
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "woocommerce-order-created",
+        "authentication": "headerAuth",
+        "options": {}
+      },
+      "id": "woocommerce-order-webhook",
+      "name": "WooCommerce Order Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [260, 400],
+      "webhookId": "woocommerce-order-created"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extract Shopify order data\nconst order = $input.first().json;\n\nreturn {\n  source: 'shopify',\n  order_id: order.id?.toString(),\n  order_number: order.name || order.order_number,\n  email: order.email,\n  phone: order.phone || order.billing_address?.phone || order.shipping_address?.phone,\n  total_price: parseFloat(order.total_price || 0),\n  currency: order.currency || 'EUR',\n  discount_codes: (order.discount_codes || []).map(d => d.code),\n  discount_amount: parseFloat(order.total_discounts || 0),\n  shopify_customer_id: order.customer?.id?.toString(),\n  checkout_token: order.checkout_token,\n  created_at: order.created_at\n};"
+      },
+      "id": "extract-shopify-order",
+      "name": "Extract Shopify Order",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extract WooCommerce order data\nconst order = $input.first().json;\n\nreturn {\n  source: 'woocommerce',\n  order_id: order.id?.toString(),\n  order_number: order.number || order.order_key,\n  email: order.billing?.email,\n  phone: order.billing?.phone,\n  total_price: parseFloat(order.total || 0),\n  currency: order.currency || 'EUR',\n  discount_codes: (order.coupon_lines || []).map(c => c.code),\n  discount_amount: parseFloat(order.discount_total || 0),\n  woocommerce_customer_id: order.customer_id?.toString(),\n  created_at: order.date_created\n};"
+      },
+      "id": "extract-woocommerce-order",
+      "name": "Extract WooCommerce Order",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 400]
+    },
+    {
+      "parameters": {},
+      "id": "merge-orders",
+      "name": "Merge Orders",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [700, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Find active recovery case for this customer\nSELECT rc.*, c.email as customer_email\nFROM public.recovery_cases rc\nJOIN public.customers c ON c.id = rc.customer_id\nWHERE rc.status = 'active'\n  AND (\n    -- Match by email\n    LOWER(c.email) = LOWER('{{ $json.email }}')\n    -- Or match by platform customer ID\n    {{ $json.shopify_customer_id ? \"OR c.shopify_customer_id = '\" + $json.shopify_customer_id + \"'\" : '' }}\n    {{ $json.woocommerce_customer_id ? \"OR c.woocommerce_customer_id = '\" + $json.woocommerce_customer_id + \"'\" : '' }}\n    -- Or match by checkout token (Shopify)\n    {{ $json.checkout_token ? \"OR rc.source_event_id = '\" + $json.checkout_token + \"'\" : '' }}\n  )\nORDER BY rc.created_at DESC\nLIMIT 1",
+        "options": {}
+      },
+      "id": "find-recovery-case",
+      "name": "Find Recovery Case",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [920, 300],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "has-case",
+              "leftValue": "={{ $json.id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "isNotEmpty"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "has-recovery-case",
+      "name": "Has Recovery Case?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1140, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Determine recovery channel attribution\nconst recoveryCase = $input.first().json;\nconst orderData = $('Merge Orders').item.json;\n\n// Check if our discount code was used\nconst usedOurDiscount = orderData.discount_codes.some(code => \n  code.startsWith('RR') // Our codes start with RR\n);\n\n// Determine attribution channel\nlet recoveryChannel = 'unknown';\n\nif (usedOurDiscount) {\n  // Check which channel had the clicked touchpoint\n  recoveryChannel = 'discount_code';\n} else {\n  // Attribute to the most recent channel that had engagement\n  recoveryChannel = 'organic_return';\n}\n\nreturn {\n  case_id: recoveryCase.id,\n  order_id: orderData.order_id,\n  order_value: orderData.total_price,\n  recovery_channel: recoveryChannel,\n  discount_used: usedOurDiscount,\n  discount_codes: orderData.discount_codes,\n  discount_amount: orderData.discount_amount,\n  original_cart_value: parseFloat(recoveryCase.cart_value) || 0,\n  customer_email: recoveryCase.customer_email,\n  sequence_type: recoveryCase.sequence_type,\n  steps_taken: recoveryCase.current_step\n};"
+      },
+      "id": "calculate-attribution",
+      "name": "Calculate Attribution",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1360, 200]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT public.mark_case_recovered(\n  '{{ $json.case_id }}'::UUID,\n  '{{ $json.order_id }}',\n  {{ $json.order_value }},\n  '{{ $json.recovery_channel }}'\n) as result",
+        "options": {}
+      },
+      "id": "mark-recovered",
+      "name": "Mark Case Recovered",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1580, 200],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Update discount code as used if applicable\nUPDATE public.discount_codes\nSET \n  times_used = times_used + 1,\n  status = CASE WHEN max_uses = 1 THEN 'used' ELSE status END,\n  used_order_id = '{{ $('Calculate Attribution').item.json.order_id }}',\n  used_at = NOW()\nWHERE code = ANY(ARRAY[{{ $('Calculate Attribution').item.json.discount_codes.map(c => \"'\" + c + \"'\").join(',') || \"''\" }}])\n  AND status = 'active'",
+        "options": {}
+      },
+      "id": "update-discount-usage",
+      "name": "Update Discount Usage",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1800, 200],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Update daily stats with recovery\nINSERT INTO public.daily_revenue_stats (stat_date, recoveries_successful, recovered_revenue)\nVALUES (CURRENT_DATE, 1, {{ $('Calculate Attribution').item.json.order_value }})\nON CONFLICT (stat_date)\nDO UPDATE SET\n  recoveries_successful = daily_revenue_stats.recoveries_successful + 1,\n  recovered_revenue = daily_revenue_stats.recovered_revenue + {{ $('Calculate Attribution').item.json.order_value }},\n  {{ $('Calculate Attribution').item.json.recovery_channel === 'email' ? 'email_recovered = daily_revenue_stats.email_recovered + 1, email_recovered_value = daily_revenue_stats.email_recovered_value + ' + $('Calculate Attribution').item.json.order_value : '' }}\n  updated_at = NOW()",
+        "options": {}
+      },
+      "id": "update-daily-stats",
+      "name": "Update Daily Stats",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2020, 200],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Log successful recovery\nconst attribution = $('Calculate Attribution').item.json;\n\nreturn {\n  status: 'recovered',\n  case_id: attribution.case_id,\n  order_id: attribution.order_id,\n  order_value: attribution.order_value,\n  original_cart_value: attribution.original_cart_value,\n  recovery_channel: attribution.recovery_channel,\n  discount_used: attribution.discount_used,\n  discount_amount: attribution.discount_amount,\n  customer_email: attribution.customer_email,\n  sequence_type: attribution.sequence_type,\n  steps_before_conversion: attribution.steps_taken,\n  roi: attribution.order_value - attribution.discount_amount,\n  timestamp: new Date().toISOString()\n};"
+      },
+      "id": "log-recovery",
+      "name": "Log Recovery",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2240, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// No recovery case found - this is a normal order, not a recovery\nconst orderData = $('Merge Orders').item.json;\n\nreturn {\n  status: 'no_recovery_case',\n  order_id: orderData.order_id,\n  email: orderData.email,\n  message: 'Order placed without matching recovery case',\n  timestamp: new Date().toISOString()\n};"
+      },
+      "id": "log-no-case",
+      "name": "Log No Case",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1360, 400]
+    }
+  ],
+  "connections": {
+    "Shopify Order Webhook": {
+      "main": [
+        [
+          {
+            "node": "Extract Shopify Order",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "WooCommerce Order Webhook": {
+      "main": [
+        [
+          {
+            "node": "Extract WooCommerce Order",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Shopify Order": {
+      "main": [
+        [
+          {
+            "node": "Merge Orders",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract WooCommerce Order": {
+      "main": [
+        [
+          {
+            "node": "Merge Orders",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge Orders": {
+      "main": [
+        [
+          {
+            "node": "Find Recovery Case",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find Recovery Case": {
+      "main": [
+        [
+          {
+            "node": "Has Recovery Case?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Recovery Case?": {
+      "main": [
+        [
+          {
+            "node": "Calculate Attribution",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log No Case",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Calculate Attribution": {
+      "main": [
+        [
+          {
+            "node": "Mark Case Recovered",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark Case Recovered": {
+      "main": [
+        [
+          {
+            "node": "Update Discount Usage",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update Discount Usage": {
+      "main": [
+        [
+          {
+            "node": "Update Daily Stats",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update Daily Stats": {
+      "main": [
+        [
+          {
+            "node": "Log Recovery",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "Revenue Recovery Engine"
+    },
+    {
+      "name": "Phase 1"
+    },
+    {
+      "name": "Tracking"
+    }
+  ],
+  "triggerCount": 0,
+  "pinData": {},
+  "notes": "## Conversion Tracker\n\n### Purpose:\nMatches completed orders to active recovery cases and tracks attribution.\n\n### Setup Instructions:\n\n#### Shopify:\n1. Go to Settings > Notifications > Webhooks\n2. Create webhook for 'Order creation'\n3. Set URL to: {your-n8n-url}/webhook/shopify-order-created\n\n#### WooCommerce:\n1. Go to WooCommerce > Settings > Advanced > Webhooks\n2. Create webhook for 'Order created'\n3. Set URL to: {your-n8n-url}/webhook/woocommerce-order-created\n4. Set authentication header\n\n### Attribution Logic:\n1. Matches order to active recovery case by email or customer ID\n2. Checks if our discount code was used\n3. Records recovery channel attribution\n4. Updates daily stats\n\n### Matching Priority:\n1. Email address\n2. Platform customer ID (Shopify/WooCommerce)\n3. Checkout token (Shopify only)"
+}

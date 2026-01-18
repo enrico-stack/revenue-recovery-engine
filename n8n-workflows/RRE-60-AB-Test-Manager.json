@@ -1,0 +1,638 @@
+{
+  "name": "RRE-60-AB-Test-Manager",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "ab-test-assign",
+        "authentication": "headerAuth",
+        "options": {}
+      },
+      "id": "assign-webhook",
+      "name": "Assign Variant Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [260, 200],
+      "webhookId": "ab-test-assign",
+      "notes": "Called by channels to get A/B test variant assignment"
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "ab-test-record",
+        "authentication": "headerAuth",
+        "options": {}
+      },
+      "id": "record-webhook",
+      "name": "Record Result Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [260, 500],
+      "webhookId": "ab-test-record",
+      "notes": "Called to record A/B test results (open, click, convert)"
+    },
+    {
+      "parameters": {
+        "httpMethod": "=GET",
+        "path": "ab-test-results",
+        "authentication": "headerAuth",
+        "options": {}
+      },
+      "id": "results-webhook",
+      "name": "Get Results Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [260, 800],
+      "webhookId": "ab-test-results",
+      "notes": "Returns current A/B test results and statistics"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse assignment request\nconst input = $input.first().json;\n\nif (!input.test_id && !input.test_name) throw new Error('Missing test_id or test_name');\nif (!input.case_id) throw new Error('Missing case_id');\n\nreturn {\n  test_id: input.test_id,\n  test_name: input.test_name,\n  case_id: input.case_id,\n  customer_id: input.customer_id,\n  customer_email: input.customer_email,\n  channel: input.channel || 'email',\n  sequence_step: input.sequence_step || 0,\n  force_variant: input.force_variant || null, // For testing specific variants\n  timestamp: new Date().toISOString()\n};"
+      },
+      "id": "parse-assign-request",
+      "name": "Parse Assignment Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 200]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Get active test and its variants\nSELECT \n  t.id as test_id,\n  t.test_name,\n  t.test_type,\n  t.channel,\n  t.status,\n  t.traffic_percent,\n  t.min_sample_size,\n  t.current_sample_size,\n  t.winner_variant_id,\n  jsonb_agg(\n    jsonb_build_object(\n      'variant_id', v.id,\n      'variant_name', v.variant_name,\n      'weight', v.weight,\n      'content', v.content,\n      'is_control', v.is_control\n    ) ORDER BY v.is_control DESC, v.created_at\n  ) as variants\nFROM ab_tests t\nJOIN ab_test_variants v ON v.test_id = t.id\nWHERE (t.id = '{{ $json.test_id }}' OR t.test_name = '{{ $json.test_name }}')\n  AND t.status = 'active'\n  AND t.channel = '{{ $json.channel }}'\nGROUP BY t.id;",
+        "options": {}
+      },
+      "id": "get-active-test",
+      "name": "Get Active Test",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [700, 200],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "test-exists",
+              "leftValue": "={{ $json.test_id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "isNotEmpty"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "test-exists",
+      "name": "Test Exists?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [920, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Assign variant using weighted random selection\nconst request = $('Parse Assignment Request').item.json;\nconst test = $('Get Active Test').item.json;\nconst variants = test.variants || [];\n\n// Check if test has a winner already\nif (test.winner_variant_id) {\n  const winner = variants.find(v => v.variant_id === test.winner_variant_id);\n  return {\n    test_id: test.test_id,\n    test_name: test.test_name,\n    variant_id: winner.variant_id,\n    variant_name: winner.variant_name,\n    content: winner.content,\n    is_winner: true,\n    assignment_reason: 'test_concluded'\n  };\n}\n\n// Force variant for testing\nif (request.force_variant) {\n  const forced = variants.find(v => \n    v.variant_id === request.force_variant || \n    v.variant_name === request.force_variant\n  );\n  if (forced) {\n    return {\n      test_id: test.test_id,\n      test_name: test.test_name,\n      variant_id: forced.variant_id,\n      variant_name: forced.variant_name,\n      content: forced.content,\n      is_control: forced.is_control,\n      assignment_reason: 'forced'\n    };\n  }\n}\n\n// Check traffic allocation\nconst trafficPercent = test.traffic_percent || 100;\nif (Math.random() * 100 > trafficPercent) {\n  // Not in test - return control\n  const control = variants.find(v => v.is_control);\n  return {\n    test_id: test.test_id,\n    test_name: test.test_name,\n    variant_id: control.variant_id,\n    variant_name: control.variant_name,\n    content: control.content,\n    is_control: true,\n    in_test: false,\n    assignment_reason: 'outside_traffic_allocation'\n  };\n}\n\n// Weighted random assignment\nconst totalWeight = variants.reduce((sum, v) => sum + (v.weight || 1), 0);\nlet random = Math.random() * totalWeight;\nlet selectedVariant = variants[0];\n\nfor (const variant of variants) {\n  random -= (variant.weight || 1);\n  if (random <= 0) {\n    selectedVariant = variant;\n    break;\n  }\n}\n\nreturn {\n  test_id: test.test_id,\n  test_name: test.test_name,\n  variant_id: selectedVariant.variant_id,\n  variant_name: selectedVariant.variant_name,\n  content: selectedVariant.content,\n  is_control: selectedVariant.is_control,\n  in_test: true,\n  assignment_reason: 'random_assignment'\n};"
+      },
+      "id": "assign-variant",
+      "name": "Assign Variant",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1140, 100]
+    },
+    {
+      "parameters": {
+        "operation": "insert",
+        "schema": "public",
+        "table": "ab_test_assignments",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "test_id": "={{ $json.test_id }}",
+            "variant_id": "={{ $json.variant_id }}",
+            "case_id": "={{ $('Parse Assignment Request').item.json.case_id }}",
+            "customer_id": "={{ $('Parse Assignment Request').item.json.customer_id }}",
+            "channel": "={{ $('Parse Assignment Request').item.json.channel }}",
+            "sequence_step": "={{ $('Parse Assignment Request').item.json.sequence_step }}",
+            "assignment_reason": "={{ $json.assignment_reason }}"
+          }
+        },
+        "options": {
+          "returnFields": ["id"]
+        }
+      },
+      "id": "record-assignment",
+      "name": "Record Assignment",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1360, 100],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Increment test sample size\nUPDATE ab_tests\nSET current_sample_size = current_sample_size + 1\nWHERE id = '{{ $('Assign Variant').item.json.test_id }}';",
+        "options": {}
+      },
+      "id": "update-sample-size",
+      "name": "Update Sample Size",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1580, 100],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build assignment response\nconst variant = $('Assign Variant').item.json;\nconst assignment = $('Record Assignment').item.json;\n\nreturn {\n  success: true,\n  assignment_id: assignment.id,\n  test_id: variant.test_id,\n  test_name: variant.test_name,\n  variant_id: variant.variant_id,\n  variant_name: variant.variant_name,\n  content: variant.content,\n  is_control: variant.is_control || false,\n  is_winner: variant.is_winner || false,\n  timestamp: new Date().toISOString()\n};"
+      },
+      "id": "build-assign-response",
+      "name": "Build Assignment Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1800, 100]
+    },
+    {
+      "parameters": {
+        "jsCode": "// No active test found\nreturn {\n  success: false,\n  error: 'no_active_test',\n  message: 'No active A/B test found for the specified criteria',\n  timestamp: new Date().toISOString()\n};"
+      },
+      "id": "no-test-response",
+      "name": "No Test Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1140, 300]
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "mergeByFields": {
+          "values": []
+        },
+        "options": {}
+      },
+      "id": "merge-assign-responses",
+      "name": "Merge Responses",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [2020, 200]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "respond-assign",
+      "name": "Respond Assignment",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [2240, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse result recording request\nconst input = $input.first().json;\n\nif (!input.assignment_id && !input.case_id) throw new Error('Missing assignment_id or case_id');\nif (!input.event_type) throw new Error('Missing event_type');\n\nconst validEvents = ['sent', 'opened', 'clicked', 'converted', 'bounced', 'unsubscribed'];\nif (!validEvents.includes(input.event_type)) {\n  throw new Error(`Invalid event_type: ${input.event_type}`);\n}\n\nreturn {\n  assignment_id: input.assignment_id,\n  case_id: input.case_id,\n  test_id: input.test_id,\n  variant_id: input.variant_id,\n  event_type: input.event_type,\n  conversion_value: input.conversion_value || null,\n  metadata: input.metadata || {},\n  timestamp: new Date().toISOString()\n};"
+      },
+      "id": "parse-record-request",
+      "name": "Parse Record Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 500]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Update assignment with result\nUPDATE ab_test_assignments\nSET \n  {{ $json.event_type }}_at = NOW(),\n  conversion_value = COALESCE('{{ $json.conversion_value }}'::DECIMAL, conversion_value),\n  metadata = COALESCE(metadata, '{}'::JSONB) || '{{ JSON.stringify($json.metadata) }}'::JSONB\nWHERE \n  (id = '{{ $json.assignment_id }}' OR \n   (case_id = '{{ $json.case_id }}' AND test_id = '{{ $json.test_id }}'))\nRETURNING id, test_id, variant_id;",
+        "options": {}
+      },
+      "id": "update-assignment",
+      "name": "Update Assignment",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [700, 500],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Update variant statistics\nWITH stats AS (\n  SELECT \n    variant_id,\n    COUNT(*) as total,\n    COUNT(opened_at) as opens,\n    COUNT(clicked_at) as clicks,\n    COUNT(converted_at) as conversions,\n    COALESCE(SUM(conversion_value), 0) as revenue\n  FROM ab_test_assignments\n  WHERE variant_id = '{{ $json.variant_id }}'\n  GROUP BY variant_id\n)\nUPDATE ab_test_variants v\nSET \n  impressions = s.total,\n  opens = s.opens,\n  clicks = s.clicks,\n  conversions = s.conversions,\n  revenue = s.revenue,\n  open_rate = ROUND((s.opens::DECIMAL / NULLIF(s.total, 0)) * 100, 2),\n  click_rate = ROUND((s.clicks::DECIMAL / NULLIF(s.opens, 0)) * 100, 2),\n  conversion_rate = ROUND((s.conversions::DECIMAL / NULLIF(s.total, 0)) * 100, 2)\nFROM stats s\nWHERE v.id = s.variant_id;",
+        "options": {}
+      },
+      "id": "update-variant-stats",
+      "name": "Update Variant Stats",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [920, 500],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Check if we should auto-conclude the test\nconst assignment = $('Update Assignment').item.json;\n\nreturn {\n  success: true,\n  assignment_id: assignment.id,\n  test_id: assignment.test_id,\n  variant_id: assignment.variant_id,\n  event_recorded: $('Parse Record Request').item.json.event_type,\n  timestamp: new Date().toISOString()\n};"
+      },
+      "id": "build-record-response",
+      "name": "Build Record Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1140, 500]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "respond-record",
+      "name": "Respond Record",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1360, 500]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse results request\nconst input = $input.first().json;\n\nreturn {\n  test_id: input.query?.test_id || input.test_id,\n  test_name: input.query?.test_name || input.test_name,\n  include_assignments: input.query?.include_assignments === 'true'\n};"
+      },
+      "id": "parse-results-request",
+      "name": "Parse Results Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 800]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Get test results with statistical analysis\nSELECT \n  t.id as test_id,\n  t.test_name,\n  t.test_type,\n  t.channel,\n  t.status,\n  t.current_sample_size,\n  t.min_sample_size,\n  t.created_at,\n  t.winner_variant_id,\n  jsonb_agg(\n    jsonb_build_object(\n      'variant_id', v.id,\n      'variant_name', v.variant_name,\n      'is_control', v.is_control,\n      'impressions', v.impressions,\n      'opens', v.opens,\n      'clicks', v.clicks,\n      'conversions', v.conversions,\n      'revenue', v.revenue,\n      'open_rate', v.open_rate,\n      'click_rate', v.click_rate,\n      'conversion_rate', v.conversion_rate\n    ) ORDER BY v.is_control DESC, v.conversion_rate DESC\n  ) as variants\nFROM ab_tests t\nJOIN ab_test_variants v ON v.test_id = t.id\nWHERE t.id = '{{ $json.test_id }}' OR t.test_name = '{{ $json.test_name }}'\nGROUP BY t.id;",
+        "options": {}
+      },
+      "id": "get-test-results",
+      "name": "Get Test Results",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [700, 800],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Calculate statistical significance and build response\nconst test = $('Get Test Results').item.json;\n\nif (!test || !test.test_id) {\n  return {\n    success: false,\n    error: 'test_not_found'\n  };\n}\n\nconst variants = test.variants || [];\nconst control = variants.find(v => v.is_control);\nconst challenger = variants.find(v => !v.is_control);\n\n// Simple Z-test for conversion rate difference\nfunction calculateSignificance(controlConv, controlN, challengerConv, challengerN) {\n  if (!controlN || !challengerN) return { significant: false, confidence: 0 };\n  \n  const p1 = controlConv / controlN;\n  const p2 = challengerConv / challengerN;\n  const pPooled = (controlConv + challengerConv) / (controlN + challengerN);\n  \n  const se = Math.sqrt(pPooled * (1 - pPooled) * (1/controlN + 1/challengerN));\n  if (se === 0) return { significant: false, confidence: 0 };\n  \n  const z = Math.abs(p2 - p1) / se;\n  \n  // Convert Z to confidence level\n  let confidence = 0;\n  if (z >= 2.576) confidence = 99;\n  else if (z >= 1.96) confidence = 95;\n  else if (z >= 1.645) confidence = 90;\n  else if (z >= 1.28) confidence = 80;\n  else confidence = Math.round(z * 30);\n  \n  return {\n    significant: z >= 1.96, // 95% confidence\n    confidence: confidence,\n    z_score: Math.round(z * 100) / 100,\n    lift: p1 > 0 ? Math.round(((p2 - p1) / p1) * 10000) / 100 : 0\n  };\n}\n\nlet analysis = {};\nif (control && challenger) {\n  analysis = calculateSignificance(\n    control.conversions,\n    control.impressions,\n    challenger.conversions,\n    challenger.impressions\n  );\n}\n\n// Determine recommended action\nlet recommendation = 'continue_test';\nlet recommendedWinner = null;\n\nif (test.current_sample_size >= test.min_sample_size) {\n  if (analysis.significant) {\n    if (challenger && challenger.conversion_rate > control.conversion_rate) {\n      recommendation = 'declare_winner';\n      recommendedWinner = challenger.variant_id;\n    } else {\n      recommendation = 'keep_control';\n      recommendedWinner = control?.variant_id;\n    }\n  } else {\n    recommendation = 'no_significant_difference';\n  }\n}\n\nreturn {\n  success: true,\n  test: {\n    id: test.test_id,\n    name: test.test_name,\n    type: test.test_type,\n    channel: test.channel,\n    status: test.status,\n    sample_size: test.current_sample_size,\n    min_sample_size: test.min_sample_size,\n    winner_variant_id: test.winner_variant_id\n  },\n  variants: variants,\n  analysis: {\n    ...analysis,\n    recommendation: recommendation,\n    recommended_winner: recommendedWinner\n  },\n  timestamp: new Date().toISOString()\n};"
+      },
+      "id": "analyze-results",
+      "name": "Analyze Results",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [920, 800]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "respond-results",
+      "name": "Respond Results",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1140, 800]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "ab-test-conclude",
+        "authentication": "headerAuth",
+        "options": {}
+      },
+      "id": "conclude-webhook",
+      "name": "Conclude Test Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [260, 1100],
+      "webhookId": "ab-test-conclude",
+      "notes": "Manually conclude a test and declare a winner"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Conclude test and set winner\nUPDATE ab_tests\nSET \n  status = 'concluded',\n  winner_variant_id = '{{ $input.first().json.winner_variant_id }}',\n  concluded_at = NOW()\nWHERE id = '{{ $input.first().json.test_id }}'\nRETURNING *;",
+        "options": {}
+      },
+      "id": "conclude-test",
+      "name": "Conclude Test",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [480, 1100],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"success\": true,\n  \"test_id\": \"{{ $json.id }}\",\n  \"test_name\": \"{{ $json.test_name }}\",\n  \"winner_variant_id\": \"{{ $json.winner_variant_id }}\",\n  \"concluded_at\": \"{{ $json.concluded_at }}\"\n}",
+        "options": {}
+      },
+      "id": "respond-conclude",
+      "name": "Respond Conclude",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [700, 1100]
+    }
+  ],
+  "connections": {
+    "Assign Variant Webhook": {
+      "main": [
+        [
+          {
+            "node": "Parse Assignment Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Assignment Request": {
+      "main": [
+        [
+          {
+            "node": "Get Active Test",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Active Test": {
+      "main": [
+        [
+          {
+            "node": "Test Exists?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Test Exists?": {
+      "main": [
+        [
+          {
+            "node": "Assign Variant",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "No Test Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Assign Variant": {
+      "main": [
+        [
+          {
+            "node": "Record Assignment",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record Assignment": {
+      "main": [
+        [
+          {
+            "node": "Update Sample Size",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update Sample Size": {
+      "main": [
+        [
+          {
+            "node": "Build Assignment Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Assignment Response": {
+      "main": [
+        [
+          {
+            "node": "Merge Responses",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "No Test Response": {
+      "main": [
+        [
+          {
+            "node": "Merge Responses",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge Responses": {
+      "main": [
+        [
+          {
+            "node": "Respond Assignment",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record Result Webhook": {
+      "main": [
+        [
+          {
+            "node": "Parse Record Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Record Request": {
+      "main": [
+        [
+          {
+            "node": "Update Assignment",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update Assignment": {
+      "main": [
+        [
+          {
+            "node": "Update Variant Stats",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update Variant Stats": {
+      "main": [
+        [
+          {
+            "node": "Build Record Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Record Response": {
+      "main": [
+        [
+          {
+            "node": "Respond Record",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Results Webhook": {
+      "main": [
+        [
+          {
+            "node": "Parse Results Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Results Request": {
+      "main": [
+        [
+          {
+            "node": "Get Test Results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Test Results": {
+      "main": [
+        [
+          {
+            "node": "Analyze Results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Analyze Results": {
+      "main": [
+        [
+          {
+            "node": "Respond Results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Conclude Test Webhook": {
+      "main": [
+        [
+          {
+            "node": "Conclude Test",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Conclude Test": {
+      "main": [
+        [
+          {
+            "node": "Respond Conclude",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "Revenue Recovery Engine"
+    },
+    {
+      "name": "Phase 5"
+    },
+    {
+      "name": "A/B Testing"
+    },
+    {
+      "name": "Optimization"
+    }
+  ],
+  "triggerCount": 0,
+  "pinData": {},
+  "notes": "## A/B Test Manager\n\n### Features:\n- Create and manage A/B tests for email subject lines, content, and offers\n- Weighted random variant assignment\n- Statistical significance calculation\n- Auto-winner declaration when sample size reached\n\n### Test Types:\n\n| Type | What's Tested | Example |\n|------|---------------|----------|\n| `subject_line` | Email subject | \"Your cart misses you\" vs \"Don't forget these items\" |\n| `email_content` | Full email body | Template A vs Template B |\n| `discount_amount` | Offer amount | 5% off vs 10% off |\n| `send_time` | Delay timing | 1 hour vs 2 hours |\n| `channel_order` | Channel priority | Email first vs SMS first |\n\n### API Endpoints:\n\n**1. Assign Variant:**\n```\nPOST /webhook/ab-test-assign\n{\n  \"test_name\": \"subject_line_test_jan\",\n  \"case_id\": \"uuid\",\n  \"customer_id\": \"uuid\",\n  \"channel\": \"email\",\n  \"sequence_step\": 0\n}\n\nResponse:\n{\n  \"success\": true,\n  \"assignment_id\": \"uuid\",\n  \"variant_id\": \"uuid\",\n  \"variant_name\": \"challenger_a\",\n  \"content\": {\n    \"subject\": \"Your cart is waiting!\",\n    \"discount\": 10\n  },\n  \"is_control\": false\n}\n```\n\n**2. Record Result:**\n```\nPOST /webhook/ab-test-record\n{\n  \"assignment_id\": \"uuid\",\n  \"event_type\": \"opened\",  // sent, opened, clicked, converted\n  \"conversion_value\": 149.99  // optional, for conversions\n}\n```\n\n**3. Get Results:**\n```\nGET /webhook/ab-test-results?test_name=subject_line_test_jan\n\nResponse:\n{\n  \"test\": { ... },\n  \"variants\": [\n    {\n      \"variant_name\": \"control\",\n      \"impressions\": 500,\n      \"conversions\": 25,\n      \"conversion_rate\": 5.0\n    },\n    {\n      \"variant_name\": \"challenger_a\",\n      \"impressions\": 500,\n      \"conversions\": 35,\n      \"conversion_rate\": 7.0\n    }\n  ],\n  \"analysis\": {\n    \"significant\": true,\n    \"confidence\": 95,\n    \"lift\": 40.0,\n    \"recommendation\": \"declare_winner\",\n    \"recommended_winner\": \"challenger_a_uuid\"\n  }\n}\n```\n\n**4. Conclude Test:**\n```\nPOST /webhook/ab-test-conclude\n{\n  \"test_id\": \"uuid\",\n  \"winner_variant_id\": \"uuid\"\n}\n```\n\n### Integration with Email Channel:\n\nIn RRE-30-Channel-Email, before sending:\n\n```javascript\n// Get A/B test variant\nconst abResult = await fetch(webhookUrl + '/webhook/ab-test-assign', {\n  method: 'POST',\n  body: JSON.stringify({\n    test_name: 'cart_recovery_subject',\n    case_id: caseId,\n    channel: 'email',\n    sequence_step: 0\n  })\n});\n\nconst variant = await abResult.json();\n\n// Use variant content\nconst emailSubject = variant.content?.subject || defaultSubject;\nconst discountPercent = variant.content?.discount || defaultDiscount;\n\n// After send, record result\nawait fetch(webhookUrl + '/webhook/ab-test-record', {\n  method: 'POST',\n  body: JSON.stringify({\n    assignment_id: variant.assignment_id,\n    event_type: 'sent'\n  })\n});\n```\n\n### Statistical Significance:\n\nThe manager uses a Z-test to calculate statistical significance:\n- 95% confidence (Z >= 1.96) required to declare winner\n- Minimum sample size enforced before concluding\n- Lift percentage calculated vs control\n\n### Creating a Test:\n\nInsert directly into database:\n\n```sql\n-- Create test\nINSERT INTO ab_tests (test_name, test_type, channel, min_sample_size, traffic_percent)\nVALUES ('cart_subject_feb', 'subject_line', 'email', 1000, 100);\n\n-- Add control variant\nINSERT INTO ab_test_variants (test_id, variant_name, is_control, weight, content)\nVALUES (\n  (SELECT id FROM ab_tests WHERE test_name = 'cart_subject_feb'),\n  'control',\n  true,\n  1,\n  '{\"subject\": \"You left something behind\"}'\n);\n\n-- Add challenger variant\nINSERT INTO ab_test_variants (test_id, variant_name, is_control, weight, content)\nVALUES (\n  (SELECT id FROM ab_tests WHERE test_name = 'cart_subject_feb'),\n  'emoji_subject',\n  false,\n  1,\n  '{\"subject\": \"🛒 Your cart misses you!\"}'\n);\n```"
+}

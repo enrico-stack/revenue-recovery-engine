@@ -1,0 +1,591 @@
+{
+  "name": "RRE-04-Browse-Abandonment",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "browse-abandonment",
+        "authentication": "headerAuth",
+        "options": {}
+      },
+      "id": "webhook-trigger",
+      "name": "Browse Event Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [260, 300],
+      "webhookId": "browse-abandonment",
+      "notes": "Receives browse abandonment events from website tracking"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Validate and parse browse abandonment event\nconst input = $input.first().json;\n\nif (!input.event_type) throw new Error('Missing event_type');\n\n// Supported events: page_view, product_view, category_view, exit_intent, session_end\nconst validEvents = ['page_view', 'product_view', 'category_view', 'exit_intent', 'session_end'];\nif (!validEvents.includes(input.event_type)) {\n  throw new Error(`Invalid event_type: ${input.event_type}`);\n}\n\n// Extract customer identifier\nconst customerId = input.customer_id || null;\nconst customerEmail = input.customer_email || input.email || null;\nconst sessionId = input.session_id || input.visitor_id;\n\nif (!sessionId && !customerEmail && !customerId) {\n  throw new Error('Must provide session_id, customer_email, or customer_id');\n}\n\nreturn {\n  event_type: input.event_type,\n  session_id: sessionId,\n  \n  // Customer info (may be anonymous)\n  customer_id: customerId,\n  customer_email: customerEmail,\n  is_anonymous: !customerEmail && !customerId,\n  \n  // Browse context\n  current_url: input.current_url || input.page_url,\n  referrer_url: input.referrer_url,\n  page_title: input.page_title,\n  \n  // Product context (if viewing product)\n  product_id: input.product_id,\n  product_name: input.product_name,\n  product_price: input.product_price,\n  product_currency: input.product_currency || 'EUR',\n  product_image_url: input.product_image_url,\n  product_category: input.product_category,\n  \n  // Category context (if browsing category)\n  category_id: input.category_id,\n  category_name: input.category_name,\n  \n  // Session metrics\n  pages_viewed: input.pages_viewed || 1,\n  time_on_site_seconds: input.time_on_site || 0,\n  products_viewed: input.products_viewed || [],\n  \n  // Device info\n  device_type: input.device_type || 'desktop',\n  user_agent: input.user_agent,\n  \n  // Source platform\n  source_platform: input.source_platform || 'website',\n  \n  timestamp: new Date().toISOString()\n};"
+      },
+      "id": "parse-event",
+      "name": "Parse Event",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "is-exit-or-session-end",
+              "leftValue": "={{ $json.event_type }}",
+              "rightValue": "exit_intent",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "or"
+        },
+        "options": {}
+      },
+      "id": "check-trigger-type",
+      "name": "Is Exit/Session End?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [700, 300]
+    },
+    {
+      "parameters": {
+        "operation": "insert",
+        "schema": "public",
+        "table": "browse_events",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "session_id": "={{ $json.session_id }}",
+            "customer_id": "={{ $json.customer_id }}",
+            "customer_email": "={{ $json.customer_email }}",
+            "event_type": "={{ $json.event_type }}",
+            "page_url": "={{ $json.current_url }}",
+            "product_id": "={{ $json.product_id }}",
+            "product_name": "={{ $json.product_name }}",
+            "product_price": "={{ $json.product_price }}",
+            "product_category": "={{ $json.product_category }}",
+            "metadata": "={{ JSON.stringify({ pages_viewed: $json.pages_viewed, time_on_site: $json.time_on_site_seconds, device: $json.device_type, products_viewed: $json.products_viewed }) }}"
+          }
+        },
+        "options": {}
+      },
+      "id": "log-browse-event",
+      "name": "Log Browse Event",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [920, 400],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "has-email",
+              "leftValue": "={{ $('Parse Event').item.json.customer_email }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "isNotEmpty"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "has-email",
+      "name": "Has Email?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [920, 200]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Check browsing patterns to determine if this is a high-intent session\nSELECT \n  COUNT(*) as total_events,\n  COUNT(DISTINCT product_id) FILTER (WHERE product_id IS NOT NULL) as products_viewed,\n  MAX(product_price) as highest_price_viewed,\n  SUM(CASE WHEN event_type = 'product_view' THEN 1 ELSE 0 END) as product_views,\n  EXTRACT(EPOCH FROM (MAX(created_at) - MIN(created_at))) as session_duration_seconds\nFROM browse_events\nWHERE session_id = '{{ $('Parse Event').item.json.session_id }}'\n  AND created_at > NOW() - INTERVAL '2 hours';",
+        "options": {}
+      },
+      "id": "get-session-metrics",
+      "name": "Get Session Metrics",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1140, 200],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Calculate browse intent score\nconst eventData = $('Parse Event').item.json;\nconst metrics = $('Get Session Metrics').item.json;\n\nlet intentScore = 0;\nlet factors = [];\n\n// Products viewed (max 30 points)\nconst productsViewed = parseInt(metrics.products_viewed) || 0;\nif (productsViewed >= 5) {\n  intentScore += 30;\n  factors.push('many_products_viewed');\n} else if (productsViewed >= 3) {\n  intentScore += 20;\n  factors.push('moderate_products_viewed');\n} else if (productsViewed >= 1) {\n  intentScore += 10;\n  factors.push('some_products_viewed');\n}\n\n// Time on site (max 25 points)\nconst timeOnSite = parseInt(metrics.session_duration_seconds) || eventData.time_on_site_seconds || 0;\nif (timeOnSite >= 300) { // 5+ minutes\n  intentScore += 25;\n  factors.push('long_session');\n} else if (timeOnSite >= 120) { // 2+ minutes\n  intentScore += 15;\n  factors.push('medium_session');\n} else if (timeOnSite >= 60) { // 1+ minute\n  intentScore += 5;\n  factors.push('short_session');\n}\n\n// Highest price viewed (max 20 points)\nconst highestPrice = parseFloat(metrics.highest_price_viewed) || eventData.product_price || 0;\nif (highestPrice >= 200) {\n  intentScore += 20;\n  factors.push('high_value_interest');\n} else if (highestPrice >= 100) {\n  intentScore += 15;\n  factors.push('medium_value_interest');\n} else if (highestPrice >= 50) {\n  intentScore += 10;\n  factors.push('some_value_interest');\n}\n\n// Exit intent signal (bonus 15 points)\nif (eventData.event_type === 'exit_intent') {\n  intentScore += 15;\n  factors.push('exit_intent_captured');\n}\n\n// Returning visitor with email (bonus 10 points)\nif (eventData.customer_email && !eventData.is_anonymous) {\n  intentScore += 10;\n  factors.push('known_customer');\n}\n\n// Determine if we should create a recovery case\nconst shouldCreateCase = intentScore >= 40 && !eventData.is_anonymous;\n\nreturn {\n  ...eventData,\n  session_metrics: metrics,\n  intent_score: intentScore,\n  intent_factors: factors,\n  should_create_case: shouldCreateCase,\n  case_type: 'browse_abandonment'\n};"
+      },
+      "id": "calculate-intent",
+      "name": "Calculate Intent Score",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1360, 200]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "should-create-case",
+              "leftValue": "={{ $json.should_create_case }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-should-create",
+      "name": "High Intent?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1580, 200]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Check for existing browse abandonment case in last 24h\nSELECT id, status, created_at\nFROM recovery_cases\nWHERE case_type = 'browse_abandonment'\n  AND (\n    customer_id = '{{ $json.customer_id }}'\n    OR (customer_id IS NULL AND metadata->>'session_id' = '{{ $json.session_id }}')\n  )\n  AND created_at > NOW() - INTERVAL '24 hours'\n  AND status = 'active'\nLIMIT 1;",
+        "options": {}
+      },
+      "id": "check-existing-case",
+      "name": "Check Existing Case",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1800, 100],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "no-existing-case",
+              "leftValue": "={{ $json.id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "isEmpty"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "no-existing-case",
+      "name": "No Existing Case?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [2020, 100]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.N8N_WEBHOOK_BASE_URL }}/webhook/customer-lookup",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"email\": \"{{ $('Calculate Intent Score').item.json.customer_email }}\",\n  \"source_platform\": \"{{ $('Calculate Intent Score').item.json.source_platform }}\"\n}",
+        "options": {}
+      },
+      "id": "lookup-customer",
+      "name": "Lookup/Create Customer",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2240, 0],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "N8N_INTERNAL_AUTH_ID",
+          "name": "n8n Internal Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build browse abandonment case data\nconst intentData = $('Calculate Intent Score').item.json;\nconst customerLookup = $('Lookup/Create Customer').item.json;\n\n// Build recommended products from session\nconst viewedProducts = intentData.session_metrics?.products_viewed || [];\nconst recommendedProducts = intentData.product_id ? [{\n  id: intentData.product_id,\n  name: intentData.product_name,\n  price: intentData.product_price,\n  currency: intentData.product_currency,\n  image_url: intentData.product_image_url,\n  category: intentData.product_category\n}] : [];\n\nreturn {\n  customer_id: customerLookup.customer_id,\n  customer_email: intentData.customer_email,\n  case_type: 'browse_abandonment',\n  source_platform: intentData.source_platform,\n  source_event_id: intentData.session_id,\n  \n  // Browse context as \"cart\" data\n  cart_value: intentData.product_price || 0,\n  cart_currency: intentData.product_currency || 'EUR',\n  cart_items: recommendedProducts,\n  abandoned_url: intentData.current_url,\n  \n  // Recovery score from intent calculation\n  recovery_score: intentData.intent_score,\n  score_factors: intentData.intent_factors,\n  \n  // Metadata\n  metadata: {\n    session_id: intentData.session_id,\n    event_type: intentData.event_type,\n    products_viewed: intentData.session_metrics?.products_viewed,\n    time_on_site: intentData.session_metrics?.session_duration_seconds,\n    highest_price_viewed: intentData.session_metrics?.highest_price_viewed,\n    device_type: intentData.device_type\n  }\n};"
+      },
+      "id": "build-case-data",
+      "name": "Build Case Data",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2460, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.N8N_WEBHOOK_BASE_URL }}/webhook/recovery-orchestrator",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "call-orchestrator",
+      "name": "Call Orchestrator",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2680, 0],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "N8N_INTERNAL_AUTH_ID",
+          "name": "n8n Internal Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build success response\nconst caseData = $('Build Case Data').item.json;\nconst orchestratorResult = $('Call Orchestrator').item?.json || {};\n\nreturn {\n  success: true,\n  action: 'case_created',\n  case_id: orchestratorResult.case_id,\n  customer_id: caseData.customer_id,\n  intent_score: caseData.recovery_score,\n  intent_factors: caseData.score_factors,\n  timestamp: new Date().toISOString()\n};"
+      },
+      "id": "success-response",
+      "name": "Success Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2900, 0]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Low intent - just log and respond\nconst eventData = $('Calculate Intent Score').item?.json || $('Parse Event').item.json;\n\nreturn {\n  success: true,\n  action: 'logged_only',\n  reason: eventData.should_create_case === false ? 'low_intent_score' : 'anonymous_user',\n  intent_score: eventData.intent_score || 0,\n  session_id: eventData.session_id,\n  timestamp: new Date().toISOString()\n};"
+      },
+      "id": "low-intent-response",
+      "name": "Low Intent Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1800, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Existing case - just update metrics\nreturn {\n  success: true,\n  action: 'existing_case_found',\n  existing_case_id: $('Check Existing Case').item.json.id,\n  timestamp: new Date().toISOString()\n};"
+      },
+      "id": "existing-case-response",
+      "name": "Existing Case Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2240, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Anonymous user - log only\nreturn {\n  success: true,\n  action: 'logged_only',\n  reason: 'anonymous_session',\n  session_id: $('Parse Event').item.json.session_id,\n  timestamp: new Date().toISOString()\n};"
+      },
+      "id": "anonymous-response",
+      "name": "Anonymous Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1140, 400]
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "mergeByFields": {
+          "values": []
+        },
+        "options": {}
+      },
+      "id": "merge-responses",
+      "name": "Merge All Responses",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [3120, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "respond-webhook",
+      "name": "Respond to Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [3340, 300]
+    }
+  ],
+  "connections": {
+    "Browse Event Webhook": {
+      "main": [
+        [
+          {
+            "node": "Parse Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Event": {
+      "main": [
+        [
+          {
+            "node": "Is Exit/Session End?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Exit/Session End?": {
+      "main": [
+        [
+          {
+            "node": "Has Email?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Browse Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Browse Event": {
+      "main": [
+        []
+      ]
+    },
+    "Has Email?": {
+      "main": [
+        [
+          {
+            "node": "Get Session Metrics",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Anonymous Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Session Metrics": {
+      "main": [
+        [
+          {
+            "node": "Calculate Intent Score",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Calculate Intent Score": {
+      "main": [
+        [
+          {
+            "node": "High Intent?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "High Intent?": {
+      "main": [
+        [
+          {
+            "node": "Check Existing Case",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Low Intent Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Existing Case": {
+      "main": [
+        [
+          {
+            "node": "No Existing Case?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "No Existing Case?": {
+      "main": [
+        [
+          {
+            "node": "Lookup/Create Customer",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Existing Case Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Lookup/Create Customer": {
+      "main": [
+        [
+          {
+            "node": "Build Case Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Case Data": {
+      "main": [
+        [
+          {
+            "node": "Call Orchestrator",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Call Orchestrator": {
+      "main": [
+        [
+          {
+            "node": "Success Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Success Response": {
+      "main": [
+        [
+          {
+            "node": "Merge All Responses",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Low Intent Response": {
+      "main": [
+        [
+          {
+            "node": "Merge All Responses",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Existing Case Response": {
+      "main": [
+        [
+          {
+            "node": "Merge All Responses",
+            "type": "main",
+            "index": 2
+          }
+        ]
+      ]
+    },
+    "Anonymous Response": {
+      "main": [
+        [
+          {
+            "node": "Merge All Responses",
+            "type": "main",
+            "index": 3
+          }
+        ]
+      ]
+    },
+    "Merge All Responses": {
+      "main": [
+        [
+          {
+            "node": "Respond to Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "Revenue Recovery Engine"
+    },
+    {
+      "name": "Phase 5"
+    },
+    {
+      "name": "Trigger"
+    },
+    {
+      "name": "Browse"
+    }
+  ],
+  "triggerCount": 0,
+  "pinData": {},
+  "notes": "## Browse Abandonment Trigger\n\n### Purpose:\nCaptures website browsing behavior and creates recovery cases for high-intent visitors who leave without adding to cart.\n\n### Event Types:\n\n| Event | When Triggered | Creates Case? |\n|-------|----------------|---------------|\n| `page_view` | Any page visit | No (logged only) |\n| `product_view` | Product page view | No (logged only) |\n| `category_view` | Category page view | No (logged only) |\n| `exit_intent` | Mouse moves to close | Yes (if high intent) |\n| `session_end` | Tab closed/navigated away | Yes (if high intent) |\n\n### Intent Score Calculation:\n\n| Factor | Points | Condition |\n|--------|--------|----------|\n| Products viewed | 10-30 | 1-5+ products |\n| Time on site | 5-25 | 1-5+ minutes |\n| Price interest | 10-20 | €50-200+ viewed |\n| Exit intent | 15 | Exit intent captured |\n| Known customer | 10 | Has email |\n\n**Minimum score to create case: 40 points**\n\n### Website Integration:\n\nAdd tracking script to your website:\n\n```javascript\n// Browse abandonment tracking\nconst RRETracker = {\n  sessionId: localStorage.getItem('rre_session') || this.generateSessionId(),\n  productsViewed: [],\n  startTime: Date.now(),\n  \n  generateSessionId() {\n    const id = 'sess_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9);\n    localStorage.setItem('rre_session', id);\n    return id;\n  },\n  \n  async trackEvent(eventType, data = {}) {\n    await fetch('https://your-n8n.com/webhook/browse-abandonment', {\n      method: 'POST',\n      headers: {\n        'Authorization': 'Bearer your-auth-key',\n        'Content-Type': 'application/json'\n      },\n      body: JSON.stringify({\n        event_type: eventType,\n        session_id: this.sessionId,\n        customer_email: window.customerEmail || null, // Set if logged in\n        current_url: window.location.href,\n        time_on_site: Math.round((Date.now() - this.startTime) / 1000),\n        products_viewed: this.productsViewed,\n        ...data\n      })\n    });\n  },\n  \n  trackProductView(product) {\n    this.productsViewed.push(product.id);\n    this.trackEvent('product_view', {\n      product_id: product.id,\n      product_name: product.name,\n      product_price: product.price,\n      product_category: product.category\n    });\n  },\n  \n  setupExitIntent() {\n    document.addEventListener('mouseout', (e) => {\n      if (e.clientY < 10) { // Mouse moving to browser chrome\n        this.trackEvent('exit_intent');\n      }\n    });\n  }\n};\n\n// Initialize\nRRETracker.setupExitIntent();\n```\n\n### API Endpoint:\n\n```\nPOST /webhook/browse-abandonment\n{\n  \"event_type\": \"exit_intent\",\n  \"session_id\": \"sess_123456\",\n  \"customer_email\": \"user@example.com\",\n  \"current_url\": \"https://store.com/products/cool-item\",\n  \"product_id\": \"prod_123\",\n  \"product_name\": \"Cool Item\",\n  \"product_price\": 149.99,\n  \"product_category\": \"Electronics\",\n  \"time_on_site\": 180,\n  \"products_viewed\": [\"prod_123\", \"prod_456\"]\n}\n```\n\n### Response:\n```json\n{\n  \"success\": true,\n  \"action\": \"case_created\",\n  \"case_id\": \"uuid\",\n  \"intent_score\": 65,\n  \"intent_factors\": [\"moderate_products_viewed\", \"medium_session\", \"exit_intent_captured\"]\n}\n```\n\n### Recovery Sequence:\nBrowse abandonment cases use the `gentle_cart` sequence by default:\n- Step 0 (24h): Soft email \"We noticed you browsing...\"\n- Step 1 (96h): Follow-up with 5% discount\n\n### Limitations:\n- Anonymous visitors are logged but no case created\n- Max 1 browse case per session per 24h\n- Lower priority than cart abandonment"
+}

@@ -1,0 +1,325 @@
+{
+  "name": "RRE-50-Daily-Digest",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 9 * * *"
+            }
+          ]
+        }
+      },
+      "id": "schedule-trigger",
+      "name": "Daily at 9 AM",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [260, 300],
+      "notes": "Runs daily at 9 AM to send previous day's digest"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Get yesterday's recovery stats\nSELECT \n  stat_date,\n  COALESCE(carts_abandoned, 0) as carts_abandoned,\n  COALESCE(carts_value, 0) as carts_value,\n  COALESCE(recoveries_attempted, 0) as recoveries_attempted,\n  COALESCE(recoveries_successful, 0) as recoveries_successful,\n  COALESCE(recovered_revenue, 0) as recovered_revenue,\n  COALESCE(emails_sent, 0) as emails_sent,\n  COALESCE(emails_opened, 0) as emails_opened,\n  COALESCE(emails_clicked, 0) as emails_clicked,\n  COALESCE(sms_sent, 0) as sms_sent,\n  COALESCE(discounts_issued, 0) as discounts_issued,\n  COALESCE(discounts_redeemed, 0) as discounts_redeemed\nFROM daily_revenue_stats\nWHERE stat_date = CURRENT_DATE - INTERVAL '1 day'\nLIMIT 1;",
+        "options": {}
+      },
+      "id": "get-yesterday-stats",
+      "name": "Get Yesterday Stats",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [480, 200],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Get weekly stats for comparison\nSELECT \n  COUNT(*) as total_cases,\n  SUM(CASE WHEN status = 'recovered' THEN 1 ELSE 0 END) as total_recovered,\n  COALESCE(SUM(recovered_order_value), 0) as total_revenue,\n  ROUND(AVG(recovery_score), 1) as avg_score,\n  ROUND(\n    (SUM(CASE WHEN status = 'recovered' THEN 1 ELSE 0 END)::DECIMAL / NULLIF(COUNT(*), 0)) * 100,\n    1\n  ) as recovery_rate\nFROM recovery_cases\nWHERE created_at >= CURRENT_DATE - INTERVAL '7 days';",
+        "options": {}
+      },
+      "id": "get-weekly-stats",
+      "name": "Get Weekly Stats",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [480, 400],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Get top recoveries from yesterday\nSELECT \n  c.email as customer_email,\n  c.full_name as customer_name,\n  rc.recovered_order_value as amount,\n  rc.cart_currency as currency,\n  rc.recovery_channel,\n  rc.sequence_type\nFROM recovery_cases rc\nJOIN customers c ON c.id = rc.customer_id\nWHERE rc.status = 'recovered'\n  AND rc.recovered_at >= CURRENT_DATE - INTERVAL '1 day'\n  AND rc.recovered_at < CURRENT_DATE\nORDER BY rc.recovered_order_value DESC\nLIMIT 5;",
+        "options": {}
+      },
+      "id": "get-top-recoveries",
+      "name": "Get Top Recoveries",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [480, 600],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Get active VIP cases needing attention\nSELECT \n  rc.id as case_id,\n  c.email as customer_email,\n  c.full_name as customer_name,\n  rc.cart_value,\n  rc.cart_currency,\n  rc.current_step,\n  rc.created_at,\n  EXTRACT(EPOCH FROM (NOW() - rc.last_contacted_at)) / 3600 as hours_since_contact\nFROM recovery_cases rc\nJOIN customers c ON c.id = rc.customer_id\nWHERE rc.status = 'active'\n  AND rc.sequence_type = 'vip_cart'\n  AND rc.last_contacted_at < NOW() - INTERVAL '12 hours'\nORDER BY rc.cart_value DESC\nLIMIT 5;",
+        "options": {}
+      },
+      "id": "get-vip-attention",
+      "name": "Get VIP Needing Attention",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [480, 800],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Combine all stats into digest format\nconst yesterday = $('Get Yesterday Stats').item?.json || {};\nconst weekly = $('Get Weekly Stats').item?.json || {};\nconst topRecoveries = $('Get Top Recoveries').all().map(i => i.json);\nconst vipAttention = $('Get VIP Needing Attention').all().map(i => i.json);\n\n// Calculate metrics\nconst recoveryRate = yesterday.recoveries_attempted > 0 \n  ? ((yesterday.recoveries_successful / yesterday.recoveries_attempted) * 100).toFixed(1)\n  : 0;\n\nconst emailOpenRate = yesterday.emails_sent > 0\n  ? ((yesterday.emails_opened / yesterday.emails_sent) * 100).toFixed(1)\n  : 0;\n\nconst emailClickRate = yesterday.emails_opened > 0\n  ? ((yesterday.emails_clicked / yesterday.emails_opened) * 100).toFixed(1)\n  : 0;\n\nconst discountRedemptionRate = yesterday.discounts_issued > 0\n  ? ((yesterday.discounts_redeemed / yesterday.discounts_issued) * 100).toFixed(1)\n  : 0;\n\n// Determine trend emoji\nconst getTrendEmoji = (current, average) => {\n  if (!average || average === 0) return '➡️';\n  const diff = ((current - average) / average) * 100;\n  if (diff > 10) return '📈';\n  if (diff < -10) return '📉';\n  return '➡️';\n};\n\n// Format currency\nconst formatCurrency = (amount, currency = 'EUR') => {\n  const symbol = currency === 'USD' ? '$' : '€';\n  return `${symbol}${(amount || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;\n};\n\n// Build top recoveries text\nlet topRecoveriesText = '';\nif (topRecoveries.length > 0) {\n  topRecoveriesText = topRecoveries.map((r, i) => \n    `${i + 1}. ${r.customer_name || r.customer_email} - ${formatCurrency(r.amount, r.currency)} (${r.recovery_channel})`\n  ).join('\\n');\n} else {\n  topRecoveriesText = 'No recoveries yesterday';\n}\n\n// Build VIP attention text\nlet vipAttentionText = '';\nif (vipAttention.length > 0) {\n  vipAttentionText = vipAttention.map(v => \n    `• ${v.customer_name || v.customer_email}: ${formatCurrency(v.cart_value, v.cart_currency)} (${Math.round(v.hours_since_contact)}h since contact)`\n  ).join('\\n');\n} else {\n  vipAttentionText = 'No VIP cases need attention';\n}\n\nreturn {\n  digest_date: new Date(Date.now() - 86400000).toISOString().split('T')[0],\n  \n  // Yesterday metrics\n  yesterday: {\n    carts_abandoned: yesterday.carts_abandoned || 0,\n    carts_value: formatCurrency(yesterday.carts_value),\n    recoveries_attempted: yesterday.recoveries_attempted || 0,\n    recoveries_successful: yesterday.recoveries_successful || 0,\n    recovered_revenue: formatCurrency(yesterday.recovered_revenue),\n    recovery_rate: recoveryRate,\n    emails_sent: yesterday.emails_sent || 0,\n    email_open_rate: emailOpenRate,\n    email_click_rate: emailClickRate,\n    sms_sent: yesterday.sms_sent || 0,\n    discounts_issued: yesterday.discounts_issued || 0,\n    discount_redemption_rate: discountRedemptionRate\n  },\n  \n  // Weekly metrics\n  weekly: {\n    total_cases: weekly.total_cases || 0,\n    total_recovered: weekly.total_recovered || 0,\n    total_revenue: formatCurrency(weekly.total_revenue),\n    avg_score: weekly.avg_score || 0,\n    recovery_rate: weekly.recovery_rate || 0\n  },\n  \n  // Trends\n  trends: {\n    revenue: getTrendEmoji(yesterday.recovered_revenue, weekly.total_revenue / 7),\n    recovery_rate: getTrendEmoji(parseFloat(recoveryRate), parseFloat(weekly.recovery_rate))\n  },\n  \n  // Details\n  top_recoveries: topRecoveriesText,\n  top_recoveries_count: topRecoveries.length,\n  vip_attention: vipAttentionText,\n  vip_attention_count: vipAttention.length,\n  \n  timestamp: new Date().toISOString()\n};"
+      },
+      "id": "build-digest",
+      "name": "Build Digest",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [700, 400]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SLACK_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"blocks\": [\n    {\n      \"type\": \"header\",\n      \"text\": {\n        \"type\": \"plain_text\",\n        \"text\": \"📊 Recovery Digest - {{ $json.digest_date }}\",\n        \"emoji\": true\n      }\n    },\n    {\n      \"type\": \"divider\"\n    },\n    {\n      \"type\": \"section\",\n      \"text\": {\n        \"type\": \"mrkdwn\",\n        \"text\": \"*💰 Revenue Recovered*\\n{{ $json.yesterday.recovered_revenue }} {{ $json.trends.revenue }}\"\n      }\n    },\n    {\n      \"type\": \"section\",\n      \"fields\": [\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*Carts Abandoned*\\n{{ $json.yesterday.carts_abandoned }} ({{ $json.yesterday.carts_value }})\"\n        },\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*Recovery Rate*\\n{{ $json.yesterday.recovery_rate }}% {{ $json.trends.recovery_rate }}\"\n        }\n      ]\n    },\n    {\n      \"type\": \"section\",\n      \"fields\": [\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*Recoveries*\\n{{ $json.yesterday.recoveries_successful }}/{{ $json.yesterday.recoveries_attempted }}\"\n        },\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*Discounts Used*\\n{{ $json.yesterday.discount_redemption_rate }}%\"\n        }\n      ]\n    },\n    {\n      \"type\": \"divider\"\n    },\n    {\n      \"type\": \"section\",\n      \"text\": {\n        \"type\": \"mrkdwn\",\n        \"text\": \"*📧 Email Performance*\"\n      }\n    },\n    {\n      \"type\": \"section\",\n      \"fields\": [\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*Sent*\\n{{ $json.yesterday.emails_sent }}\"\n        },\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*Open Rate*\\n{{ $json.yesterday.email_open_rate }}%\"\n        },\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*Click Rate*\\n{{ $json.yesterday.email_click_rate }}%\"\n        },\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*SMS Sent*\\n{{ $json.yesterday.sms_sent }}\"\n        }\n      ]\n    },\n    {\n      \"type\": \"divider\"\n    },\n    {\n      \"type\": \"section\",\n      \"text\": {\n        \"type\": \"mrkdwn\",\n        \"text\": \"*🏆 Top Recoveries*\\n{{ $json.top_recoveries }}\"\n      }\n    },\n    {{ $json.vip_attention_count > 0 ? '{\"type\": \"divider\"},{\"type\": \"section\",\"text\": {\"type\": \"mrkdwn\",\"text\": \"*⚠️ VIP Cases Need Attention*\\\\n' + $json.vip_attention + '\"}},' : '' }}\n    {\n      \"type\": \"divider\"\n    },\n    {\n      \"type\": \"section\",\n      \"text\": {\n        \"type\": \"mrkdwn\",\n        \"text\": \"*📈 7-Day Summary*\\nTotal Cases: {{ $json.weekly.total_cases }} | Recovered: {{ $json.weekly.total_recovered }} | Revenue: {{ $json.weekly.total_revenue }} | Rate: {{ $json.weekly.recovery_rate }}%\"\n      }\n    },\n    {\n      \"type\": \"context\",\n      \"elements\": [\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"Revenue Recovery Engine | Generated {{ $json.timestamp }}\"\n        }\n      ]\n    }\n  ]\n}",
+        "options": {}
+      },
+      "id": "send-slack-digest",
+      "name": "Send Slack Digest",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [920, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "has-email-recipients",
+              "leftValue": "={{ $env.DIGEST_EMAIL_RECIPIENTS }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "isNotEmpty"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-email-digest",
+      "name": "Send Email Digest?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [920, 500]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.resend.com/emails",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"from\": \"{{ $env.RESEND_FROM_EMAIL || 'digest@yourdomain.com' }}\",\n  \"to\": {{ JSON.stringify($env.DIGEST_EMAIL_RECIPIENTS.split(',').map(e => e.trim())) }},\n  \"subject\": \"📊 Recovery Digest - {{ $('Build Digest').item.json.digest_date }} | {{ $('Build Digest').item.json.yesterday.recovered_revenue }} Recovered\",\n  \"html\": \"<div style='font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;'><h1 style='color: #333;'>📊 Daily Recovery Digest</h1><p style='color: #666;'>{{ $('Build Digest').item.json.digest_date }}</p><div style='background: #f5f5f5; padding: 20px; border-radius: 8px; margin: 20px 0;'><h2 style='color: #2ecc71; margin-top: 0;'>💰 {{ $('Build Digest').item.json.yesterday.recovered_revenue }}</h2><p style='margin: 0; color: #666;'>Revenue Recovered</p></div><table style='width: 100%; border-collapse: collapse;'><tr><td style='padding: 10px; border-bottom: 1px solid #eee;'><strong>Carts Abandoned</strong></td><td style='padding: 10px; border-bottom: 1px solid #eee; text-align: right;'>{{ $('Build Digest').item.json.yesterday.carts_abandoned }} ({{ $('Build Digest').item.json.yesterday.carts_value }})</td></tr><tr><td style='padding: 10px; border-bottom: 1px solid #eee;'><strong>Recovery Rate</strong></td><td style='padding: 10px; border-bottom: 1px solid #eee; text-align: right;'>{{ $('Build Digest').item.json.yesterday.recovery_rate }}%</td></tr><tr><td style='padding: 10px; border-bottom: 1px solid #eee;'><strong>Emails Sent</strong></td><td style='padding: 10px; border-bottom: 1px solid #eee; text-align: right;'>{{ $('Build Digest').item.json.yesterday.emails_sent }}</td></tr><tr><td style='padding: 10px; border-bottom: 1px solid #eee;'><strong>Email Open Rate</strong></td><td style='padding: 10px; border-bottom: 1px solid #eee; text-align: right;'>{{ $('Build Digest').item.json.yesterday.email_open_rate }}%</td></tr><tr><td style='padding: 10px; border-bottom: 1px solid #eee;'><strong>SMS Sent</strong></td><td style='padding: 10px; border-bottom: 1px solid #eee; text-align: right;'>{{ $('Build Digest').item.json.yesterday.sms_sent }}</td></tr></table><h3 style='margin-top: 30px;'>🏆 Top Recoveries</h3><pre style='background: #f9f9f9; padding: 15px; border-radius: 4px; overflow-x: auto;'>{{ $('Build Digest').item.json.top_recoveries }}</pre>{{ $('Build Digest').item.json.vip_attention_count > 0 ? '<h3 style=\\\"color: #e74c3c;\\\">⚠️ VIP Cases Need Attention</h3><pre style=\\\"background: #fff5f5; padding: 15px; border-radius: 4px;\\\">' + $('Build Digest').item.json.vip_attention + '</pre>' : '' }}<div style='margin-top: 30px; padding: 15px; background: #e8f4fd; border-radius: 8px;'><h4 style='margin-top: 0;'>📈 7-Day Summary</h4><p>Total Cases: {{ $('Build Digest').item.json.weekly.total_cases }} | Recovered: {{ $('Build Digest').item.json.weekly.total_recovered }} | Revenue: {{ $('Build Digest').item.json.weekly.total_revenue }}</p></div><p style='color: #999; font-size: 12px; margin-top: 30px;'>Revenue Recovery Engine</p></div>\"\n}",
+        "options": {}
+      },
+      "id": "send-email-digest",
+      "name": "Send Email Digest",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1140, 500],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "RESEND_CREDENTIALS_ID",
+          "name": "Resend API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Log digest sent\nconst digestData = $('Build Digest').item.json;\n\nreturn {\n  status: 'digest_sent',\n  digest_date: digestData.digest_date,\n  recovered_revenue: digestData.yesterday.recovered_revenue,\n  recovery_rate: digestData.yesterday.recovery_rate,\n  channels: {\n    slack: true,\n    email: !!$env.DIGEST_EMAIL_RECIPIENTS\n  },\n  vip_alerts: digestData.vip_attention_count,\n  timestamp: new Date().toISOString()\n};"
+      },
+      "id": "log-digest",
+      "name": "Log Digest Sent",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1360, 400]
+    }
+  ],
+  "connections": {
+    "Daily at 9 AM": {
+      "main": [
+        [
+          {
+            "node": "Get Yesterday Stats",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Get Weekly Stats",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Get Top Recoveries",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Get VIP Needing Attention",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Yesterday Stats": {
+      "main": [
+        [
+          {
+            "node": "Build Digest",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Weekly Stats": {
+      "main": [
+        [
+          {
+            "node": "Build Digest",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Top Recoveries": {
+      "main": [
+        [
+          {
+            "node": "Build Digest",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get VIP Needing Attention": {
+      "main": [
+        [
+          {
+            "node": "Build Digest",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Digest": {
+      "main": [
+        [
+          {
+            "node": "Send Slack Digest",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Send Email Digest?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Slack Digest": {
+      "main": [
+        [
+          {
+            "node": "Log Digest Sent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Email Digest?": {
+      "main": [
+        [
+          {
+            "node": "Send Email Digest",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Send Email Digest": {
+      "main": [
+        [
+          {
+            "node": "Log Digest Sent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "Revenue Recovery Engine"
+    },
+    {
+      "name": "Phase 4"
+    },
+    {
+      "name": "Analytics"
+    },
+    {
+      "name": "Reporting"
+    }
+  ],
+  "triggerCount": 0,
+  "pinData": {},
+  "notes": "## Daily Recovery Digest\n\n### Schedule:\nRuns daily at 9:00 AM (server timezone)\n\n### Report Contents:\n\n**Yesterday's Metrics:**\n- Revenue recovered\n- Carts abandoned (count + value)\n- Recovery rate\n- Email performance (sent, open rate, click rate)\n- SMS sent\n- Discount redemption rate\n\n**Highlights:**\n- Top 5 recoveries with amounts\n- VIP cases needing attention\n\n**7-Day Summary:**\n- Total cases\n- Total recovered\n- Total revenue\n- Average recovery rate\n\n### Channels:\n- **Slack**: Always sent to SLACK_WEBHOOK_URL\n- **Email**: Sent if DIGEST_EMAIL_RECIPIENTS is set (comma-separated)\n\n### Environment Variables:\n- SLACK_WEBHOOK_URL - Slack incoming webhook\n- DIGEST_EMAIL_RECIPIENTS - Comma-separated email list (optional)\n- RESEND_FROM_EMAIL - Sender email for digest\n\n### Customization:\n- Adjust schedule in \"Daily at 9 AM\" node\n- Modify SQL queries for different metrics\n- Edit Slack/email templates for branding"
+}

@@ -1,0 +1,307 @@
+{
+  "name": "RRE-22-Sequence-Payment-Failure",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "payment-sequence",
+        "authentication": "headerAuth",
+        "options": {}
+      },
+      "id": "webhook-trigger",
+      "name": "Payment Sequence Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [260, 300],
+      "webhookId": "payment-sequence",
+      "notes": "Called by Orchestrator for payment failure cases"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Validate incoming payment failure case\nconst input = $input.first().json;\n\nif (!input.case_id) throw new Error('Missing case_id');\n\nreturn {\n  case_id: input.case_id,\n  customer_id: input.customer_id,\n  customer_email: input.customer?.email,\n  customer_phone: input.customer?.phone,\n  customer_name: input.customer?.full_name || input.customer?.first_name || 'Customer',\n  \n  // Payment failure specific data\n  failure_type: input.cart_data?.failure_type || 'payment',\n  failure_reason: input.cart_data?.friendly_reason || 'Payment issue',\n  amount: input.cart_value,\n  currency: input.cart_currency || 'EUR',\n  update_payment_url: input.abandoned_url,\n  \n  // Subscription info (if applicable)\n  is_subscription: input.metadata?.is_subscription || false,\n  subscription_id: input.cart_data?.subscription_id,\n  \n  // Communication preferences\n  email_opt_in: input.customer?.email_opt_in !== false,\n  sms_opt_in: input.customer?.sms_opt_in === true,\n  \n  // Sequence tracking\n  sequence_type: 'payment_failure',\n  recovery_score: input.recovery_score || 70\n};"
+      },
+      "id": "validate-case",
+      "name": "Validate Case",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "has-email",
+              "leftValue": "={{ $json.customer_email }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "isNotEmpty"
+              }
+            },
+            {
+              "id": "email-opt-in",
+              "leftValue": "={{ $json.email_opt_in }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "can-send-email",
+      "name": "Can Send Email?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [700, 200]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.N8N_WEBHOOK_BASE_URL }}/webhook/send-recovery-email",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"case_id\": \"{{ $('Validate Case').item.json.case_id }}\",\n  \"customer_id\": \"{{ $('Validate Case').item.json.customer_id }}\",\n  \"customer_email\": \"{{ $('Validate Case').item.json.customer_email }}\",\n  \"customer_name\": \"{{ $('Validate Case').item.json.customer_name }}\",\n  \"template_type\": \"payment_failed\",\n  \"cart_value\": {{ $('Validate Case').item.json.amount }},\n  \"cart_currency\": \"{{ $('Validate Case').item.json.currency }}\",\n  \"cart_items\": [],\n  \"abandoned_url\": \"{{ $('Validate Case').item.json.update_payment_url }}\",\n  \"sequence_step\": 0,\n  \"custom_data\": {\n    \"failure_reason\": \"{{ $('Validate Case').item.json.failure_reason }}\",\n    \"is_subscription\": {{ $('Validate Case').item.json.is_subscription }}\n  }\n}",
+        "options": {}
+      },
+      "id": "send-immediate-email",
+      "name": "Send Immediate Email",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [920, 100],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "N8N_INTERNAL_AUTH_ID",
+          "name": "n8n Internal Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "schema": "public",
+        "table": "recovery_cases",
+        "columnToMatchOn": "id",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "id": "={{ $('Validate Case').item.json.case_id }}",
+            "current_step": 1,
+            "next_action_at": "={{ new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString() }}",
+            "last_contacted_at": "={{ new Date().toISOString() }}"
+          }
+        },
+        "options": {}
+      },
+      "id": "schedule-step-2",
+      "name": "Schedule Step 2 (24h)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1140, 100],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "has-phone",
+              "leftValue": "={{ $('Validate Case').item.json.customer_phone }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "isNotEmpty"
+              }
+            },
+            {
+              "id": "sms-opt-in",
+              "leftValue": "={{ $('Validate Case').item.json.sms_opt_in }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "can-send-sms",
+      "name": "Can Send SMS?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [700, 400]
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "schema": "public",
+        "table": "recovery_cases",
+        "columnToMatchOn": "id",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "id": "={{ $('Validate Case').item.json.case_id }}",
+            "metadata": "={{ JSON.stringify({ ...JSON.parse($('Validate Case').item.json.metadata || '{}'), sms_scheduled: true, sms_step_2_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString() }) }}"
+          }
+        },
+        "options": {}
+      },
+      "id": "flag-sms-for-step-2",
+      "name": "Flag SMS for Step 2",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [920, 400],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Log sequence initiation\nconst caseData = $('Validate Case').item.json;\nconst emailSent = $('Send Immediate Email').item?.json?.success || false;\n\nreturn {\n  status: 'sequence_initiated',\n  case_id: caseData.case_id,\n  customer_email: caseData.customer_email,\n  amount: caseData.amount,\n  failure_type: caseData.failure_type,\n  immediate_email_sent: emailSent,\n  next_action: 'Step 2 (SMS) in 24 hours',\n  timestamp: new Date().toISOString()\n};"
+      },
+      "id": "log-result",
+      "name": "Log Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1360, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// No communication channel available\nconst caseData = $('Validate Case').item.json;\n\nreturn {\n  status: 'no_channel_available',\n  case_id: caseData.case_id,\n  reason: 'No email or SMS available for this customer',\n  email_available: !!caseData.customer_email && caseData.email_opt_in,\n  sms_available: !!caseData.customer_phone && caseData.sms_opt_in,\n  timestamp: new Date().toISOString()\n};"
+      },
+      "id": "log-no-channel",
+      "name": "Log No Channel",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [920, 600]
+    }
+  ],
+  "connections": {
+    "Payment Sequence Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate Case",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Case": {
+      "main": [
+        [
+          {
+            "node": "Can Send Email?",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Can Send SMS?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Can Send Email?": {
+      "main": [
+        [
+          {
+            "node": "Send Immediate Email",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log No Channel",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Immediate Email": {
+      "main": [
+        [
+          {
+            "node": "Schedule Step 2 (24h)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Schedule Step 2 (24h)": {
+      "main": [
+        [
+          {
+            "node": "Log Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Can Send SMS?": {
+      "main": [
+        [
+          {
+            "node": "Flag SMS for Step 2",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "Revenue Recovery Engine"
+    },
+    {
+      "name": "Phase 2"
+    },
+    {
+      "name": "Sequence"
+    },
+    {
+      "name": "Payment"
+    }
+  ],
+  "triggerCount": 0,
+  "pinData": {},
+  "notes": "## Payment Failure Recovery Sequence\n\n### Sequence Steps:\n\n**Step 0 (Immediate):**\n- Send email notification about payment failure\n- Include link to update payment method\n\n**Step 1 (24 hours):**\n- Send SMS reminder (if phone available)\n- Second email if no SMS\n\n**Step 2 (72 hours):**\n- Final email with alternative payment options\n- Offer small discount (5%) as incentive\n\n**Step 3 (96 hours):**\n- Expire case\n\n### Special Handling:\n- Subscription failures get higher priority\n- No aggressive discounting (payment failures have high intent)\n- Focus on removing friction, not incentivizing\n\n### Email Templates Used:\n- `payment_failed` - Initial notification\n- `payment_reminder` - Follow-up reminder\n- `payment_final` - Final attempt with alternatives\n\n### Integration with Standard Sequence:\nThe standard sequence processor (RRE-20) handles steps 1-3.\nThis workflow handles immediate Step 0 and sets up the case."
+}

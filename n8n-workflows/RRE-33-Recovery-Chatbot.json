@@ -1,0 +1,873 @@
+{
+  "name": "RRE-33-Recovery-Chatbot",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "recovery-chatbot",
+        "authentication": "headerAuth",
+        "options": {}
+      },
+      "id": "webhook-trigger",
+      "name": "Chat Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [260, 300],
+      "webhookId": "recovery-chatbot",
+      "notes": "Receives chat messages from website widget or messaging platforms"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extract and validate incoming message\nconst input = $input.first().json;\n\nif (!input.message) throw new Error('Missing message');\n\n// Determine session ID - either existing or create new\nconst sessionId = input.session_id || `chat_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;\n\nreturn {\n  session_id: sessionId,\n  message: input.message.trim(),\n  customer_email: input.customer_email || null,\n  customer_id: input.customer_id || null,\n  case_id: input.case_id || null,\n  channel: input.channel || 'web_widget',\n  timestamp: new Date().toISOString(),\n  is_new_session: !input.session_id\n};"
+      },
+      "id": "parse-message",
+      "name": "Parse Message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 300]
+    },
+    {
+      "parameters": {
+        "operation": "select",
+        "schema": "public",
+        "table": "chatbot_sessions",
+        "returnAll": false,
+        "limit": 1,
+        "where": {
+          "values": [
+            {
+              "column": "session_id",
+              "value": "={{ $json.session_id }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "get-session",
+      "name": "Get Existing Session",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [700, 300],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "has-session",
+              "leftValue": "={{ $json.id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "isNotEmpty"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "session-exists",
+      "name": "Session Exists?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [920, 300]
+    },
+    {
+      "parameters": {
+        "operation": "insert",
+        "schema": "public",
+        "table": "chatbot_sessions",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "session_id": "={{ $('Parse Message').item.json.session_id }}",
+            "customer_id": "={{ $('Parse Message').item.json.customer_id }}",
+            "case_id": "={{ $('Parse Message').item.json.case_id }}",
+            "channel": "={{ $('Parse Message').item.json.channel }}",
+            "conversation_log": "={{ JSON.stringify([]) }}",
+            "status": "active"
+          }
+        },
+        "options": {
+          "returnFields": ["*"]
+        }
+      },
+      "id": "create-session",
+      "name": "Create Session",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1140, 400],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Merge session data\nconst parseData = $('Parse Message').item.json;\nconst existingSession = $('Get Existing Session').item.json;\n\nreturn {\n  ...parseData,\n  db_session_id: existingSession.id,\n  customer_id: existingSession.customer_id || parseData.customer_id,\n  case_id: existingSession.case_id || parseData.case_id,\n  conversation_log: JSON.parse(existingSession.conversation_log || '[]'),\n  session_status: existingSession.status,\n  escalated_at: existingSession.escalated_at\n};"
+      },
+      "id": "use-existing-session",
+      "name": "Use Existing Session",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1140, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Merge new session data\nconst parseData = $('Parse Message').item.json;\nconst newSession = $('Create Session').item.json;\n\nreturn {\n  ...parseData,\n  db_session_id: newSession.id,\n  customer_id: newSession.customer_id || parseData.customer_id,\n  case_id: newSession.case_id || parseData.case_id,\n  conversation_log: [],\n  session_status: 'active',\n  escalated_at: null\n};"
+      },
+      "id": "use-new-session",
+      "name": "Use New Session",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1360, 400]
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "mergeByFields": {
+          "values": []
+        },
+        "options": {}
+      },
+      "id": "merge-sessions",
+      "name": "Merge Sessions",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [1580, 300]
+    },
+    {
+      "parameters": {
+        "operation": "select",
+        "schema": "public",
+        "table": "recovery_cases",
+        "returnAll": false,
+        "limit": 1,
+        "where": {
+          "values": [
+            {
+              "column": "id",
+              "value": "={{ $json.case_id }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "get-case-context",
+      "name": "Get Case Context",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1800, 200],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "select",
+        "schema": "public",
+        "table": "customers",
+        "returnAll": false,
+        "limit": 1,
+        "where": {
+          "values": [
+            {
+              "column": "id",
+              "value": "={{ $('Merge Sessions').item.json.customer_id }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "get-customer-context",
+      "name": "Get Customer Context",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1800, 400],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build full context for AI\nconst sessionData = $('Merge Sessions').item.json;\nconst caseData = $('Get Case Context').item?.json || {};\nconst customerData = $('Get Customer Context').item?.json || {};\n\n// Parse cart items if present\nlet cartItems = [];\ntry {\n  cartItems = JSON.parse(caseData.cart_items || '[]');\n} catch (e) {\n  cartItems = [];\n}\n\n// Calculate current discount tier\nconst currentDiscount = caseData.current_discount_percent || 0;\nconst maxDiscount = caseData.max_discount_allowed || 15;\nconst canOfferMoreDiscount = currentDiscount < maxDiscount;\nconst nextDiscountTier = Math.min(currentDiscount + 5, maxDiscount);\n\nreturn {\n  // Session info\n  session_id: sessionData.session_id,\n  db_session_id: sessionData.db_session_id,\n  message: sessionData.message,\n  conversation_log: sessionData.conversation_log,\n  channel: sessionData.channel,\n  \n  // Customer context\n  customer: {\n    id: customerData.id,\n    name: customerData.full_name || customerData.first_name || 'Customer',\n    email: customerData.email,\n    tier: customerData.customer_tier || 'standard',\n    total_orders: customerData.total_orders || 0,\n    lifetime_value: customerData.lifetime_value || 0,\n    total_recoveries: customerData.total_recoveries || 0\n  },\n  \n  // Case context\n  recovery_case: {\n    id: caseData.id,\n    type: caseData.case_type || 'abandoned_cart',\n    cart_value: caseData.cart_value || 0,\n    currency: caseData.cart_currency || 'EUR',\n    cart_items: cartItems,\n    abandoned_url: caseData.abandoned_url,\n    recovery_score: caseData.recovery_score || 50,\n    current_step: caseData.current_step || 0\n  },\n  \n  // Discount context\n  discount: {\n    current_percent: currentDiscount,\n    max_allowed: maxDiscount,\n    can_offer_more: canOfferMoreDiscount,\n    next_tier: nextDiscountTier,\n    active_code: caseData.discount_code_used\n  },\n  \n  // Store info (from env or config)\n  store: {\n    name: $env.STORE_NAME || 'Our Store',\n    free_shipping_threshold: parseFloat($env.FREE_SHIPPING_THRESHOLD || '75'),\n    currency_symbol: caseData.cart_currency === 'USD' ? '$' : '€'\n  }\n};"
+      },
+      "id": "build-context",
+      "name": "Build AI Context",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2020, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Detect customer intent/objection from message\nconst ctx = $input.first().json;\nconst message = ctx.message.toLowerCase();\n\n// Intent detection patterns\nconst intents = {\n  price_concern: /(too expensive|can't afford|cheaper|discount|price|cost|budget)/i,\n  size_concern: /(size|fit|sizing|measurements|too big|too small)/i,\n  shipping_concern: /(shipping|delivery|ship|freight|postage)/i,\n  trust_concern: /(scam|legit|trust|real|authentic|genuine|fake)/i,\n  thinking: /(think about|not sure|maybe|later|decide)/i,\n  product_question: /(quality|material|made of|how does|works|features)/i,\n  checkout_help: /(checkout|buy|purchase|order|cart|pay|payment)/i,\n  status_inquiry: /(order status|where.*order|tracking|shipped|when.*arrive)/i,\n  greeting: /(hello|hi|hey|good morning|good afternoon)/i,\n  goodbye: /(bye|goodbye|thanks|thank you)/i,\n  ready_to_buy: /(want to buy|ready|purchase now|complete|let's do it|i'll take it)/i\n};\n\n// Detect primary intent\nlet detectedIntent = 'general';\nlet intentScore = 0;\n\nfor (const [intent, pattern] of Object.entries(intents)) {\n  if (pattern.test(message)) {\n    detectedIntent = intent;\n    break;\n  }\n}\n\n// Check for escalation triggers\nconst escalationTriggers = [\n  /speak.*human|real person|manager|supervisor/i,\n  /complaint|refund|return|damaged|wrong/i,\n  /angry|frustrated|upset|furious/i,\n  /legal|lawyer|sue/i\n];\n\nconst needsEscalation = escalationTriggers.some(pattern => pattern.test(message));\n\nreturn {\n  ...ctx,\n  detected_intent: detectedIntent,\n  needs_escalation: needsEscalation,\n  message_lower: message\n};"
+      },
+      "id": "detect-intent",
+      "name": "Detect Intent",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2240, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "needs-escalation",
+              "leftValue": "={{ $json.needs_escalation }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-escalation",
+      "name": "Needs Escalation?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [2460, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.telegram.org/bot{{ $env.TELEGRAM_BOT_TOKEN }}/sendMessage",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"chat_id\": \"{{ $env.TELEGRAM_SUPPORT_CHAT_ID }}\",\n  \"text\": \"🚨 *ESCALATION NEEDED*\\n\\n*Customer:* {{ $json.customer.name }} ({{ $json.customer.email }})\\n*Cart Value:* {{ $json.store.currency_symbol }}{{ $json.recovery_case.cart_value }}\\n*Message:* {{ $json.message }}\\n\\n*Session ID:* {{ $json.session_id }}\\n*Intent:* {{ $json.detected_intent }}\",\n  \"parse_mode\": \"Markdown\"\n}",
+        "options": {}
+      },
+      "id": "escalate-telegram",
+      "name": "Escalate to Telegram",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2680, 200]
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "schema": "public",
+        "table": "chatbot_sessions",
+        "columnToMatchOn": "id",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "id": "={{ $('Detect Intent').item.json.db_session_id }}",
+            "status": "escalated",
+            "escalated_at": "={{ new Date().toISOString() }}"
+          }
+        },
+        "options": {}
+      },
+      "id": "mark-escalated",
+      "name": "Mark Escalated",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2900, 200],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Return escalation response\nconst ctx = $('Detect Intent').item.json;\n\nreturn {\n  session_id: ctx.session_id,\n  response: \"I understand this needs personal attention. I've notified our support team who will reach out to you shortly. Is there anything else I can help with in the meantime?\",\n  action_taken: 'escalated',\n  escalated_to: 'telegram',\n  timestamp: new Date().toISOString()\n};"
+      },
+      "id": "escalation-response",
+      "name": "Escalation Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3120, 200]
+    },
+    {
+      "parameters": {
+        "model": "gpt-4o",
+        "messages": {
+          "values": [
+            {
+              "role": "system",
+              "content": "=You are a friendly, helpful recovery assistant for {{ $json.store.name }}. Your goal is to help customers complete their purchase while addressing any concerns they have.\n\nCUSTOMER CONTEXT:\n- Name: {{ $json.customer.name }}\n- Customer tier: {{ $json.customer.tier }}\n- Previous orders: {{ $json.customer.total_orders }}\n- Lifetime value: {{ $json.store.currency_symbol }}{{ $json.customer.lifetime_value }}\n\nCURRENT CART:\n- Value: {{ $json.store.currency_symbol }}{{ $json.recovery_case.cart_value }}\n- Items: {{ JSON.stringify($json.recovery_case.cart_items) }}\n- Checkout URL: {{ $json.recovery_case.abandoned_url }}\n\nDISCOUNT RULES:\n- Current discount offered: {{ $json.discount.current_percent }}%\n- Maximum allowed: {{ $json.discount.max_allowed }}%\n- Can offer more: {{ $json.discount.can_offer_more }}\n- Next tier available: {{ $json.discount.next_tier }}%\n{{ $json.discount.active_code ? '- Active code: ' + $json.discount.active_code : '' }}\n\nSTORE POLICIES:\n- Free shipping on orders over {{ $json.store.currency_symbol }}{{ $json.store.free_shipping_threshold }}\n\nGUIDELINES:\n1. Be conversational and helpful, not pushy\n2. Address the specific concern the customer raised\n3. Only offer discounts when there's price resistance AND you can offer more\n4. When offering a discount, use the exact phrase: [GENERATE_DISCOUNT:X%] where X is the discount percentage\n5. Keep responses concise (2-3 sentences max)\n6. Include the checkout link when appropriate using: [CHECKOUT_LINK]\n7. If the customer seems ready to buy, congratulate them and provide the checkout link\n\nDETECTED INTENT: {{ $json.detected_intent }}\n\nRespond naturally to the customer's message."
+            },
+            {
+              "role": "user",
+              "content": "={{ $json.message }}"
+            }
+          ]
+        },
+        "options": {
+          "temperature": 0.7,
+          "maxTokens": 300
+        }
+      },
+      "id": "generate-response",
+      "name": "Generate AI Response",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1.8,
+      "position": [2680, 400],
+      "credentials": {
+        "openAiApi": {
+          "id": "OPENAI_CREDENTIALS_ID",
+          "name": "OpenAI API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Process AI response and handle special commands\nconst ctx = $('Detect Intent').item.json;\nconst aiResponse = $('Generate AI Response').item.json.message?.content || $('Generate AI Response').item.json.text || '';\n\nlet finalResponse = aiResponse;\nlet discountGenerated = null;\nlet discountPercent = 0;\n\n// Check for discount generation command\nconst discountMatch = aiResponse.match(/\\[GENERATE_DISCOUNT:(\\d+)%\\]/);\nif (discountMatch && ctx.discount.can_offer_more) {\n  discountPercent = parseInt(discountMatch[1]);\n  // Cap at max allowed\n  discountPercent = Math.min(discountPercent, ctx.discount.max_allowed);\n  discountGenerated = true;\n  // Remove the command from response (will be replaced after discount creation)\n  finalResponse = finalResponse.replace(/\\[GENERATE_DISCOUNT:\\d+%\\]/, '[DISCOUNT_CODE_PLACEHOLDER]');\n}\n\n// Replace checkout link placeholder\nfinalResponse = finalResponse.replace(/\\[CHECKOUT_LINK\\]/g, ctx.recovery_case.abandoned_url || 'your cart');\n\nreturn {\n  ...ctx,\n  ai_response: finalResponse,\n  needs_discount: discountGenerated,\n  requested_discount_percent: discountPercent,\n  original_response: aiResponse\n};"
+      },
+      "id": "process-response",
+      "name": "Process Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2900, 400]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "needs-discount",
+              "leftValue": "={{ $json.needs_discount }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-discount-needed",
+      "name": "Needs Discount?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [3120, 400]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.N8N_WEBHOOK_BASE_URL }}/webhook/create-discount",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"case_id\": \"{{ $json.recovery_case.id }}\",\n  \"discount_percent\": {{ $json.requested_discount_percent }},\n  \"valid_days\": 3,\n  \"sync_shopify\": true,\n  \"sync_woocommerce\": true,\n  \"source\": \"chatbot\"\n}",
+        "options": {}
+      },
+      "id": "create-discount",
+      "name": "Create Discount Code",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [3340, 300],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "N8N_INTERNAL_AUTH_ID",
+          "name": "n8n Internal Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Finalize response with discount code\nconst ctx = $('Process Response').item.json;\nconst discountResult = $('Create Discount Code').item?.json || {};\n\nlet finalResponse = ctx.ai_response;\n\nif (discountResult.discount_code) {\n  // Replace placeholder with actual discount code\n  finalResponse = finalResponse.replace(\n    '[DISCOUNT_CODE_PLACEHOLDER]',\n    `Here's your exclusive code: **${discountResult.discount_code}** for ${ctx.requested_discount_percent}% off!`\n  );\n} else {\n  // Discount creation failed, remove placeholder\n  finalResponse = finalResponse.replace('[DISCOUNT_CODE_PLACEHOLDER]', '');\n}\n\nreturn {\n  session_id: ctx.session_id,\n  response: finalResponse.trim(),\n  discount_code: discountResult.discount_code || null,\n  discount_percent: ctx.requested_discount_percent || 0,\n  intent_detected: ctx.detected_intent,\n  action_taken: discountResult.discount_code ? 'discount_offered' : 'response_sent',\n  timestamp: new Date().toISOString()\n};"
+      },
+      "id": "finalize-with-discount",
+      "name": "Finalize with Discount",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3560, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Finalize response without discount\nconst ctx = $('Process Response').item.json;\n\nreturn {\n  session_id: ctx.session_id,\n  response: ctx.ai_response.replace('[DISCOUNT_CODE_PLACEHOLDER]', '').trim(),\n  discount_code: null,\n  discount_percent: 0,\n  intent_detected: ctx.detected_intent,\n  action_taken: 'response_sent',\n  timestamp: new Date().toISOString()\n};"
+      },
+      "id": "finalize-no-discount",
+      "name": "Finalize No Discount",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3340, 500]
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "mergeByFields": {
+          "values": []
+        },
+        "options": {}
+      },
+      "id": "merge-responses",
+      "name": "Merge Responses",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [3780, 400]
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "schema": "public",
+        "table": "chatbot_sessions",
+        "columnToMatchOn": "session_id",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "session_id": "={{ $json.session_id }}",
+            "conversation_log": "={{ JSON.stringify([...$('Build AI Context').item.json.conversation_log, { role: 'user', content: $('Build AI Context').item.json.message, timestamp: new Date().toISOString() }, { role: 'assistant', content: $json.response, timestamp: $json.timestamp, action: $json.action_taken }]) }}",
+            "updated_at": "={{ new Date().toISOString() }}"
+          }
+        },
+        "options": {}
+      },
+      "id": "update-conversation-log",
+      "name": "Update Conversation Log",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [4000, 400],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "insert",
+        "schema": "public",
+        "table": "touchpoints",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "customer_id": "={{ $('Build AI Context').item.json.customer.id }}",
+            "case_id": "={{ $('Build AI Context').item.json.recovery_case.id }}",
+            "channel": "chatbot",
+            "action_type": "={{ $json.action_taken }}",
+            "message_template": "chatbot_conversation",
+            "metadata": "={{ JSON.stringify({ session_id: $json.session_id, intent: $json.intent_detected, discount_code: $json.discount_code }) }}"
+          }
+        },
+        "options": {}
+      },
+      "id": "log-touchpoint",
+      "name": "Log Touchpoint",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [4220, 400],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ success: true, session_id: $('Merge Responses').item.json.session_id, response: $('Merge Responses').item.json.response, discount_code: $('Merge Responses').item.json.discount_code, timestamp: $('Merge Responses').item.json.timestamp }) }}",
+        "options": {}
+      },
+      "id": "return-response",
+      "name": "Return Response",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [4440, 400]
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "mergeByFields": {
+          "values": []
+        },
+        "options": {}
+      },
+      "id": "merge-all-responses",
+      "name": "Merge All Responses",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [4000, 200]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ success: true, session_id: $json.session_id, response: $json.response, action_taken: $json.action_taken, timestamp: $json.timestamp }) }}",
+        "options": {}
+      },
+      "id": "return-escalation-response",
+      "name": "Return Escalation Response",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [4220, 200]
+    }
+  ],
+  "connections": {
+    "Chat Webhook": {
+      "main": [
+        [
+          {
+            "node": "Parse Message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Message": {
+      "main": [
+        [
+          {
+            "node": "Get Existing Session",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Existing Session": {
+      "main": [
+        [
+          {
+            "node": "Session Exists?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Session Exists?": {
+      "main": [
+        [
+          {
+            "node": "Use Existing Session",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Create Session",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Session": {
+      "main": [
+        [
+          {
+            "node": "Use New Session",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Use Existing Session": {
+      "main": [
+        [
+          {
+            "node": "Merge Sessions",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Use New Session": {
+      "main": [
+        [
+          {
+            "node": "Merge Sessions",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge Sessions": {
+      "main": [
+        [
+          {
+            "node": "Get Case Context",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Get Customer Context",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Case Context": {
+      "main": [
+        [
+          {
+            "node": "Build AI Context",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Customer Context": {
+      "main": [
+        [
+          {
+            "node": "Build AI Context",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build AI Context": {
+      "main": [
+        [
+          {
+            "node": "Detect Intent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Detect Intent": {
+      "main": [
+        [
+          {
+            "node": "Needs Escalation?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Needs Escalation?": {
+      "main": [
+        [
+          {
+            "node": "Escalate to Telegram",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Generate AI Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Escalate to Telegram": {
+      "main": [
+        [
+          {
+            "node": "Mark Escalated",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark Escalated": {
+      "main": [
+        [
+          {
+            "node": "Escalation Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Escalation Response": {
+      "main": [
+        [
+          {
+            "node": "Merge All Responses",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generate AI Response": {
+      "main": [
+        [
+          {
+            "node": "Process Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Process Response": {
+      "main": [
+        [
+          {
+            "node": "Needs Discount?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Needs Discount?": {
+      "main": [
+        [
+          {
+            "node": "Create Discount Code",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Finalize No Discount",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Discount Code": {
+      "main": [
+        [
+          {
+            "node": "Finalize with Discount",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Finalize with Discount": {
+      "main": [
+        [
+          {
+            "node": "Merge Responses",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Finalize No Discount": {
+      "main": [
+        [
+          {
+            "node": "Merge Responses",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge Responses": {
+      "main": [
+        [
+          {
+            "node": "Update Conversation Log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update Conversation Log": {
+      "main": [
+        [
+          {
+            "node": "Log Touchpoint",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Touchpoint": {
+      "main": [
+        [
+          {
+            "node": "Return Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge All Responses": {
+      "main": [
+        [
+          {
+            "node": "Return Escalation Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "Revenue Recovery Engine"
+    },
+    {
+      "name": "Phase 3"
+    },
+    {
+      "name": "AI"
+    },
+    {
+      "name": "Chatbot"
+    }
+  ],
+  "triggerCount": 0,
+  "pinData": {},
+  "notes": "## AI Recovery Chatbot\n\n### Features:\n\n**Intent Detection:**\n- Price concerns → Offer discounts within allowed limits\n- Size concerns → Link to size guide\n- Shipping concerns → Mention free shipping threshold\n- Trust concerns → Reassure with policies\n- Ready to buy → Provide checkout link\n\n**Discount Generation:**\n- AI can trigger discount creation via [GENERATE_DISCOUNT:X%] command\n- Respects max discount limits per case\n- Syncs to Shopify/WooCommerce via Discount Manager\n\n**Escalation:**\n- Detects escalation triggers (complaints, anger, legal)\n- Sends alert to Telegram support channel\n- Marks session as escalated\n\n**Session Management:**\n- Persistent conversation history\n- Customer and case context loaded per message\n- Touchpoints logged for analytics\n\n### API Endpoint:\n\n```\nPOST /webhook/recovery-chatbot\nHeaders: Authorization: Bearer <auth-key>\n\nBody:\n{\n  \"message\": \"This is too expensive for me\",\n  \"session_id\": \"optional-existing-session\",\n  \"customer_email\": \"customer@example.com\",\n  \"customer_id\": \"uuid\",\n  \"case_id\": \"uuid\",\n  \"channel\": \"web_widget\"\n}\n\nResponse:\n{\n  \"success\": true,\n  \"session_id\": \"chat_xxx\",\n  \"response\": \"I understand budget is important...\",\n  \"discount_code\": \"RR5ABC123\",\n  \"timestamp\": \"2024-01-15T10:30:00Z\"\n}\n```\n\n### Environment Variables:\n- TELEGRAM_BOT_TOKEN - For escalation alerts\n- TELEGRAM_SUPPORT_CHAT_ID - Chat to receive escalations\n- STORE_NAME - Store name for AI context\n- FREE_SHIPPING_THRESHOLD - For shipping-related responses"
+}

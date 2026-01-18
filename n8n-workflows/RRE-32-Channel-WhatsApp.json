@@ -1,0 +1,537 @@
+{
+  "name": "RRE-32-Channel-WhatsApp",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "send-recovery-whatsapp",
+        "authentication": "headerAuth",
+        "options": {}
+      },
+      "id": "webhook-trigger",
+      "name": "WhatsApp Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [260, 300],
+      "webhookId": "send-recovery-whatsapp",
+      "notes": "Called by sequences to send WhatsApp messages"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Validate and prepare WhatsApp message data\nconst input = $input.first().json;\n\nif (!input.customer_phone) throw new Error('Missing customer_phone');\nif (!input.template_type) throw new Error('Missing template_type');\n\n// Normalize phone number to E.164 format\nlet phone = input.customer_phone.replace(/[^0-9+]/g, '');\nif (!phone.startsWith('+')) {\n  // Assume European number if no country code\n  phone = '+' + phone;\n}\n\n// WhatsApp template configurations\nconst templates = {\n  cart_reminder: {\n    template_name: 'cart_reminder',\n    language: 'en',\n    components: [\n      {\n        type: 'body',\n        parameters: [\n          { type: 'text', text: input.customer_name || 'there' },\n          { type: 'text', text: `${input.cart_currency || '€'}${input.cart_value || 0}` }\n        ]\n      },\n      {\n        type: 'button',\n        sub_type: 'url',\n        index: 0,\n        parameters: [\n          { type: 'text', text: input.abandoned_url || '' }\n        ]\n      }\n    ]\n  },\n  vip_whatsapp: {\n    template_name: 'vip_recovery',\n    language: 'en',\n    components: [\n      {\n        type: 'body',\n        parameters: [\n          { type: 'text', text: input.customer_name || 'Valued Customer' },\n          { type: 'text', text: `${input.discount_percent || 10}%` },\n          { type: 'text', text: input.discount_code || '' }\n        ]\n      },\n      {\n        type: 'button',\n        sub_type: 'url',\n        index: 0,\n        parameters: [\n          { type: 'text', text: input.abandoned_url || '' }\n        ]\n      }\n    ]\n  },\n  payment_reminder: {\n    template_name: 'payment_update',\n    language: 'en',\n    components: [\n      {\n        type: 'body',\n        parameters: [\n          { type: 'text', text: input.customer_name || 'there' },\n          { type: 'text', text: `${input.cart_currency || '€'}${input.cart_value || 0}` }\n        ]\n      },\n      {\n        type: 'button',\n        sub_type: 'url',\n        index: 0,\n        parameters: [\n          { type: 'text', text: input.payment_update_url || input.abandoned_url || '' }\n        ]\n      }\n    ]\n  },\n  chatbot_handoff: {\n    template_name: 'chat_available',\n    language: 'en',\n    components: [\n      {\n        type: 'body',\n        parameters: [\n          { type: 'text', text: input.customer_name || 'there' }\n        ]\n      }\n    ]\n  }\n};\n\nconst templateConfig = templates[input.template_type] || templates.cart_reminder;\n\nreturn {\n  case_id: input.case_id,\n  customer_id: input.customer_id,\n  customer_phone: phone,\n  customer_name: input.customer_name || 'Customer',\n  \n  // Template info\n  template_type: input.template_type,\n  template_name: templateConfig.template_name,\n  template_language: templateConfig.language,\n  template_components: templateConfig.components,\n  \n  // Message context\n  cart_value: input.cart_value,\n  cart_currency: input.cart_currency || 'EUR',\n  abandoned_url: input.abandoned_url,\n  discount_code: input.discount_code,\n  discount_percent: input.discount_percent,\n  \n  // Tracking\n  sequence_step: input.sequence_step || 0,\n  \n  timestamp: new Date().toISOString()\n};"
+      },
+      "id": "prepare-message",
+      "name": "Prepare Message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Check if we can send WhatsApp to this customer\nSELECT \n  CASE \n    WHEN COUNT(*) >= 2 THEN FALSE  -- Max 2 WhatsApp per 24h\n    WHEN EXISTS (\n      SELECT 1 FROM touchpoints \n      WHERE customer_id = '{{ $json.customer_id }}'\n        AND channel = 'whatsapp'\n        AND created_at > NOW() - INTERVAL '6 hours'\n    ) THEN FALSE  -- Min 6h between WhatsApp\n    ELSE TRUE\n  END as can_send,\n  COUNT(*) as messages_today\nFROM touchpoints\nWHERE customer_id = '{{ $json.customer_id }}'\n  AND channel = 'whatsapp'\n  AND created_at > NOW() - INTERVAL '24 hours';",
+        "options": {}
+      },
+      "id": "check-rate-limit",
+      "name": "Check Rate Limit",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [700, 300],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "can-send",
+              "leftValue": "={{ $json.can_send }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-can-send",
+      "name": "Can Send?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [920, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://graph.facebook.com/v18.0/{{ $env.WHATSAPP_PHONE_NUMBER_ID }}/messages",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"messaging_product\": \"whatsapp\",\n  \"to\": \"{{ $('Prepare Message').item.json.customer_phone.replace('+', '') }}\",\n  \"type\": \"template\",\n  \"template\": {\n    \"name\": \"{{ $('Prepare Message').item.json.template_name }}\",\n    \"language\": {\n      \"code\": \"{{ $('Prepare Message').item.json.template_language }}\"\n    },\n    \"components\": {{ JSON.stringify($('Prepare Message').item.json.template_components) }}\n  }\n}",
+        "options": {}
+      },
+      "id": "send-whatsapp",
+      "name": "Send WhatsApp (Meta API)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1140, 200],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "WHATSAPP_CREDENTIALS_ID",
+          "name": "WhatsApp Business API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "insert",
+        "schema": "public",
+        "table": "touchpoints",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "customer_id": "={{ $('Prepare Message').item.json.customer_id }}",
+            "case_id": "={{ $('Prepare Message').item.json.case_id }}",
+            "channel": "whatsapp",
+            "action_type": "sent",
+            "message_template": "={{ $('Prepare Message').item.json.template_type }}",
+            "metadata": "={{ JSON.stringify({ whatsapp_message_id: $('Send WhatsApp (Meta API)').item.json.messages?.[0]?.id, phone: $('Prepare Message').item.json.customer_phone, template: $('Prepare Message').item.json.template_name }) }}"
+          }
+        },
+        "options": {}
+      },
+      "id": "log-touchpoint",
+      "name": "Log Touchpoint",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1360, 200],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "schema": "public",
+        "table": "daily_revenue_stats",
+        "columnToMatchOn": "stat_date",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "stat_date": "={{ new Date().toISOString().split('T')[0] }}",
+            "whatsapp_sent": "={{ ($('Get Current Stats').item?.json?.whatsapp_sent || 0) + 1 }}"
+          }
+        },
+        "options": {}
+      },
+      "id": "update-stats",
+      "name": "Update Daily Stats",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1580, 200],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build success response\nconst messageData = $('Prepare Message').item.json;\nconst whatsappResult = $('Send WhatsApp (Meta API)').item?.json || {};\n\nreturn {\n  success: true,\n  case_id: messageData.case_id,\n  customer_phone: messageData.customer_phone,\n  template_type: messageData.template_type,\n  whatsapp_message_id: whatsappResult.messages?.[0]?.id,\n  timestamp: messageData.timestamp\n};"
+      },
+      "id": "build-success-response",
+      "name": "Build Success Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1800, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Rate limited - return skip response\nconst messageData = $('Prepare Message').item.json;\nconst rateLimit = $('Check Rate Limit').item.json;\n\nreturn {\n  success: false,\n  skipped: true,\n  reason: 'rate_limited',\n  case_id: messageData.case_id,\n  customer_phone: messageData.customer_phone,\n  messages_today: rateLimit.messages_today,\n  message: 'WhatsApp rate limit reached for this customer',\n  timestamp: new Date().toISOString()\n};"
+      },
+      "id": "rate-limit-response",
+      "name": "Rate Limit Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1140, 400]
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "mergeByFields": {
+          "values": []
+        },
+        "options": {}
+      },
+      "id": "merge-responses",
+      "name": "Merge Responses",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [2020, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "respond-webhook",
+      "name": "Respond to Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [2240, 300]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "whatsapp-status-callback",
+        "authentication": "none",
+        "options": {}
+      },
+      "id": "status-callback",
+      "name": "Status Callback Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [260, 600],
+      "webhookId": "whatsapp-status-callback",
+      "notes": "Receives delivery status updates from WhatsApp"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse WhatsApp status callback\nconst input = $input.first().json;\n\n// Handle verification request (GET)\nif (input.query?.['hub.mode'] === 'subscribe') {\n  return {\n    is_verification: true,\n    challenge: input.query['hub.challenge']\n  };\n}\n\n// Handle status update\nconst entry = input.body?.entry?.[0];\nconst changes = entry?.changes?.[0];\nconst statuses = changes?.value?.statuses?.[0];\n\nif (!statuses) {\n  return { is_verification: false, no_status: true };\n}\n\nreturn {\n  is_verification: false,\n  message_id: statuses.id,\n  status: statuses.status, // sent, delivered, read, failed\n  timestamp: statuses.timestamp,\n  recipient_id: statuses.recipient_id,\n  error: statuses.errors?.[0]\n};"
+      },
+      "id": "parse-status",
+      "name": "Parse Status",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 600]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "is-verification",
+              "leftValue": "={{ $json.is_verification }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-verification",
+      "name": "Is Verification?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [700, 600]
+    },
+    {
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "={{ $json.challenge }}",
+        "options": {}
+      },
+      "id": "respond-verification",
+      "name": "Respond Verification",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [920, 500]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "has-status",
+              "leftValue": "={{ $json.message_id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "isNotEmpty"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "has-status-update",
+      "name": "Has Status?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [920, 700]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Update touchpoint with delivery status\nUPDATE touchpoints\nSET \n  action_type = CASE \n    WHEN '{{ $json.status }}' = 'read' THEN 'opened'\n    WHEN '{{ $json.status }}' = 'delivered' THEN 'delivered'\n    WHEN '{{ $json.status }}' = 'failed' THEN 'failed'\n    ELSE action_type\n  END,\n  metadata = metadata || jsonb_build_object(\n    'whatsapp_status', '{{ $json.status }}',\n    'status_timestamp', '{{ $json.timestamp }}'\n  )\nWHERE channel = 'whatsapp'\n  AND metadata->>'whatsapp_message_id' = '{{ $json.message_id }}';",
+        "options": {}
+      },
+      "id": "update-touchpoint-status",
+      "name": "Update Touchpoint Status",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1140, 700],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"status\": \"ok\"}",
+        "options": {}
+      },
+      "id": "respond-status-ok",
+      "name": "Respond OK",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1360, 700]
+    }
+  ],
+  "connections": {
+    "WhatsApp Webhook": {
+      "main": [
+        [
+          {
+            "node": "Prepare Message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Message": {
+      "main": [
+        [
+          {
+            "node": "Check Rate Limit",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Rate Limit": {
+      "main": [
+        [
+          {
+            "node": "Can Send?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Can Send?": {
+      "main": [
+        [
+          {
+            "node": "Send WhatsApp (Meta API)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Rate Limit Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send WhatsApp (Meta API)": {
+      "main": [
+        [
+          {
+            "node": "Log Touchpoint",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Touchpoint": {
+      "main": [
+        [
+          {
+            "node": "Update Daily Stats",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update Daily Stats": {
+      "main": [
+        [
+          {
+            "node": "Build Success Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Success Response": {
+      "main": [
+        [
+          {
+            "node": "Merge Responses",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Rate Limit Response": {
+      "main": [
+        [
+          {
+            "node": "Merge Responses",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge Responses": {
+      "main": [
+        [
+          {
+            "node": "Respond to Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Status Callback Webhook": {
+      "main": [
+        [
+          {
+            "node": "Parse Status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Status": {
+      "main": [
+        [
+          {
+            "node": "Is Verification?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Verification?": {
+      "main": [
+        [
+          {
+            "node": "Respond Verification",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Has Status?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Status?": {
+      "main": [
+        [
+          {
+            "node": "Update Touchpoint Status",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond OK",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update Touchpoint Status": {
+      "main": [
+        [
+          {
+            "node": "Respond OK",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "Revenue Recovery Engine"
+    },
+    {
+      "name": "Phase 5"
+    },
+    {
+      "name": "Channel"
+    },
+    {
+      "name": "WhatsApp"
+    }
+  ],
+  "triggerCount": 0,
+  "pinData": {},
+  "notes": "## WhatsApp Business Channel\n\n### Features:\n- Send templated WhatsApp messages via Meta Business API\n- Rate limiting (max 2/day, min 6h between messages)\n- Delivery status tracking (sent, delivered, read)\n- Multiple template types for different scenarios\n\n### Template Types:\n\n| Type | Use Case | Required Params |\n|------|----------|----------------|\n| `cart_reminder` | Standard cart recovery | customer_name, cart_value, abandoned_url |\n| `vip_whatsapp` | VIP recovery with discount | customer_name, discount_code, discount_percent, abandoned_url |\n| `payment_reminder` | Payment failure | customer_name, cart_value, payment_update_url |\n| `chatbot_handoff` | Invite to chat | customer_name |\n\n### WhatsApp Business Setup:\n\n1. Create Meta Business Account\n2. Set up WhatsApp Business API\n3. Create message templates (must be approved by Meta)\n4. Get Phone Number ID and Access Token\n\n### Template Approval:\nMeta requires template approval. Create templates in Meta Business Suite:\n\n**cart_reminder:**\n```\nHi {{1}}, you left items worth {{2}} in your cart! \nComplete your purchase now: {{3}}\n```\n\n**vip_recovery:**\n```\nHi {{1}}, as a valued customer, here's an exclusive {{2}} off with code {{3}}.\nShop now: {{4}}\n```\n\n### API Endpoints:\n\n**Send Message:**\n```\nPOST /webhook/send-recovery-whatsapp\n{\n  \"case_id\": \"uuid\",\n  \"customer_id\": \"uuid\",\n  \"customer_phone\": \"+1234567890\",\n  \"customer_name\": \"John\",\n  \"template_type\": \"cart_reminder\",\n  \"cart_value\": 150,\n  \"cart_currency\": \"EUR\",\n  \"abandoned_url\": \"https://store.com/checkout\"\n}\n```\n\n**Status Callback:**\n```\nPOST /webhook/whatsapp-status-callback\n(Configured in Meta Business Suite)\n```\n\n### Environment Variables:\n- WHATSAPP_PHONE_NUMBER_ID - Meta Phone Number ID\n- WHATSAPP_ACCESS_TOKEN - Meta access token (in credentials)\n\n### Rate Limits:\n- Max 2 WhatsApp per customer per 24 hours\n- Min 6 hours between messages to same customer"
+}

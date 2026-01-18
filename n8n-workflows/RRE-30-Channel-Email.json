@@ -1,0 +1,285 @@
+{
+  "name": "RRE-30-Channel-Email",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "send-recovery-email",
+        "authentication": "headerAuth",
+        "options": {
+          "responseMode": "responseNode"
+        }
+      },
+      "id": "webhook-trigger",
+      "name": "Email Request Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [260, 300],
+      "webhookId": "send-recovery-email"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Validate and prepare email data\nconst input = $input.first().json;\n\n// Required fields\nif (!input.case_id) throw new Error('Missing case_id');\nif (!input.customer_email) throw new Error('Missing customer_email');\nif (!input.template_type) throw new Error('Missing template_type');\n\nreturn {\n  case_id: input.case_id,\n  customer_id: input.customer_id,\n  to_email: input.customer_email,\n  to_name: input.customer_name || 'Customer',\n  template_type: input.template_type, // 'reminder_1', 'reminder_2', 'final_chance', 'payment_failed'\n  \n  // Cart/Order context\n  cart_value: input.cart_value || 0,\n  cart_currency: input.cart_currency || 'EUR',\n  cart_items: input.cart_items || [],\n  abandoned_url: input.abandoned_url,\n  \n  // Discount info\n  discount_code: input.discount_code,\n  discount_percent: input.discount_percent || 0,\n  \n  // Customization\n  subject_override: input.subject,\n  custom_message: input.custom_message,\n  \n  // Metadata for tracking\n  source_platform: input.source_platform || 'shopify',\n  sequence_step: input.sequence_step || 1\n};"
+      },
+      "id": "validate-input",
+      "name": "Validate Input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM public.should_contact_customer(\n  '{{ $json.customer_id }}'::UUID,\n  'email',\n  3,  -- max 3 emails per 24h\n  4   -- min 4 hours between emails\n) as result",
+        "options": {}
+      },
+      "id": "check-contact-allowed",
+      "name": "Check Contact Allowed",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [700, 300],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "can-contact",
+              "leftValue": "={{ $json.result.can_contact }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "is-allowed",
+      "name": "Contact Allowed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [920, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build email content based on template type\nconst data = $('Validate Input').item.json;\n\nconst templates = {\n  reminder_1: {\n    subject: `Did you forget something? Your cart is waiting`,\n    preheader: `Complete your order and get ${data.discount_percent}% off`,\n    headline: `Your cart is waiting for you`,\n    body: `Hi ${data.to_name},\\n\\nWe noticed you left some items in your cart. Don't worry - we've saved them for you!`,\n    cta_text: 'Complete Your Order',\n    urgency: null\n  },\n  reminder_2: {\n    subject: `Still thinking about it? Here's ${data.discount_percent}% off`,\n    preheader: `Your exclusive discount expires soon`,\n    headline: `We saved your cart!`,\n    body: `Hi ${data.to_name},\\n\\nYour items are still waiting. We'd hate to see them go to someone else!`,\n    cta_text: 'Claim Your Discount',\n    urgency: 'Items in your cart are selling fast!'\n  },\n  final_chance: {\n    subject: `Last chance: ${data.discount_percent}% off expires today`,\n    preheader: `Final reminder - your cart will be cleared soon`,\n    headline: `Final Reminder`,\n    body: `Hi ${data.to_name},\\n\\nThis is your last chance to complete your order with ${data.discount_percent}% off. Your cart will be cleared in 24 hours.`,\n    cta_text: 'Complete Order Now',\n    urgency: 'Your discount expires in 24 hours!'\n  },\n  payment_failed: {\n    subject: `Action needed: Update your payment method`,\n    preheader: `There was an issue with your payment`,\n    headline: `Payment Update Required`,\n    body: `Hi ${data.to_name},\\n\\nWe couldn't process your recent payment. Please update your payment information to complete your order.`,\n    cta_text: 'Update Payment',\n    urgency: null\n  }\n};\n\nconst template = templates[data.template_type] || templates.reminder_1;\n\n// Format cart items for email\nconst formatCurrency = (amount, currency) => {\n  return new Intl.NumberFormat('en-EU', { style: 'currency', currency }).format(amount);\n};\n\nconst cartItemsHtml = data.cart_items.map(item => `\n  <tr>\n    <td style=\"padding: 12px;\">\n      ${item.image_url ? `<img src=\"${item.image_url}\" width=\"60\" style=\"border-radius: 4px;\">` : ''}\n    </td>\n    <td style=\"padding: 12px;\">\n      <strong>${item.title || item.name}</strong>\n      ${item.variant_title ? `<br><small>${item.variant_title}</small>` : ''}\n      <br><small>Qty: ${item.quantity}</small>\n    </td>\n    <td style=\"padding: 12px; text-align: right;\">\n      ${formatCurrency(item.price * item.quantity, data.cart_currency)}\n    </td>\n  </tr>\n`).join('');\n\n// Calculate totals\nconst subtotal = data.cart_value;\nconst discount = data.discount_percent ? (subtotal * data.discount_percent / 100) : 0;\nconst total = subtotal - discount;\n\n// Build HTML email\nconst htmlBody = `\n<!DOCTYPE html>\n<html>\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n</head>\n<body style=\"margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif; background-color: #f5f5f5;\">\n  <table width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"background-color: #f5f5f5; padding: 40px 20px;\">\n    <tr>\n      <td align=\"center\">\n        <table width=\"600\" cellpadding=\"0\" cellspacing=\"0\" style=\"background-color: #ffffff; border-radius: 8px; overflow: hidden;\">\n          <!-- Header -->\n          <tr>\n            <td style=\"background-color: #1a1a1a; padding: 24px; text-align: center;\">\n              <h1 style=\"color: #ffffff; margin: 0; font-size: 24px;\">{{STORE_NAME}}</h1>\n            </td>\n          </tr>\n          \n          <!-- Content -->\n          <tr>\n            <td style=\"padding: 40px;\">\n              <h2 style=\"margin: 0 0 16px 0; color: #1a1a1a;\">${template.headline}</h2>\n              <p style=\"color: #666666; line-height: 1.6; margin: 0 0 24px 0;\">\n                ${template.body.replace(/\\n/g, '<br>')}\n              </p>\n              \n              ${template.urgency ? `\n              <div style=\"background-color: #fff3cd; border-left: 4px solid #ffc107; padding: 12px 16px; margin-bottom: 24px;\">\n                <strong style=\"color: #856404;\">⚡ ${template.urgency}</strong>\n              </div>\n              ` : ''}\n              \n              ${data.discount_code ? `\n              <div style=\"background-color: #d4edda; border: 2px dashed #28a745; padding: 16px; text-align: center; margin-bottom: 24px; border-radius: 8px;\">\n                <p style=\"margin: 0 0 8px 0; color: #155724;\">Your exclusive discount code:</p>\n                <p style=\"margin: 0; font-size: 24px; font-weight: bold; color: #155724; letter-spacing: 2px;\">${data.discount_code}</p>\n                <p style=\"margin: 8px 0 0 0; color: #155724;\">${data.discount_percent}% OFF your order</p>\n              </div>\n              ` : ''}\n              \n              <!-- Cart Items -->\n              <table width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"border: 1px solid #e0e0e0; border-radius: 8px; margin-bottom: 24px;\">\n                <tr style=\"background-color: #f8f9fa;\">\n                  <th style=\"padding: 12px; text-align: left; border-bottom: 1px solid #e0e0e0;\">Product</th>\n                  <th style=\"padding: 12px; text-align: left; border-bottom: 1px solid #e0e0e0;\">Details</th>\n                  <th style=\"padding: 12px; text-align: right; border-bottom: 1px solid #e0e0e0;\">Price</th>\n                </tr>\n                ${cartItemsHtml}\n                <tr style=\"background-color: #f8f9fa;\">\n                  <td colspan=\"2\" style=\"padding: 12px; text-align: right;\"><strong>Subtotal:</strong></td>\n                  <td style=\"padding: 12px; text-align: right;\">${formatCurrency(subtotal, data.cart_currency)}</td>\n                </tr>\n                ${discount > 0 ? `\n                <tr style=\"background-color: #d4edda;\">\n                  <td colspan=\"2\" style=\"padding: 12px; text-align: right; color: #155724;\"><strong>Discount (${data.discount_percent}%):</strong></td>\n                  <td style=\"padding: 12px; text-align: right; color: #155724;\">-${formatCurrency(discount, data.cart_currency)}</td>\n                </tr>\n                ` : ''}\n                <tr>\n                  <td colspan=\"2\" style=\"padding: 12px; text-align: right;\"><strong style=\"font-size: 18px;\">Total:</strong></td>\n                  <td style=\"padding: 12px; text-align: right;\"><strong style=\"font-size: 18px;\">${formatCurrency(total, data.cart_currency)}</strong></td>\n                </tr>\n              </table>\n              \n              <!-- CTA Button -->\n              <table width=\"100%\" cellpadding=\"0\" cellspacing=\"0\">\n                <tr>\n                  <td align=\"center\">\n                    <a href=\"${data.abandoned_url}${data.discount_code ? `?discount=${data.discount_code}` : ''}\" \n                       style=\"display: inline-block; background-color: #007bff; color: #ffffff; text-decoration: none; padding: 16px 32px; border-radius: 8px; font-weight: bold; font-size: 16px;\">\n                      ${template.cta_text}\n                    </a>\n                  </td>\n                </tr>\n              </table>\n            </td>\n          </tr>\n          \n          <!-- Footer -->\n          <tr>\n            <td style=\"background-color: #f8f9fa; padding: 24px; text-align: center; border-top: 1px solid #e0e0e0;\">\n              <p style=\"margin: 0 0 8px 0; color: #666666; font-size: 14px;\">Questions? Reply to this email or contact us.</p>\n              <p style=\"margin: 0; color: #999999; font-size: 12px;\">\n                <a href=\"{{UNSUBSCRIBE_URL}}\" style=\"color: #999999;\">Unsubscribe</a> | \n                <a href=\"{{PRIVACY_URL}}\" style=\"color: #999999;\">Privacy Policy</a>\n              </p>\n            </td>\n          </tr>\n        </table>\n      </td>\n    </tr>\n  </table>\n</body>\n</html>\n`;\n\n// Plain text version\nconst textBody = `\n${template.headline}\n\n${template.body}\n\n${template.urgency ? `⚡ ${template.urgency}\\n` : ''}\n\n${data.discount_code ? `Your discount code: ${data.discount_code} (${data.discount_percent}% off)\\n` : ''}\n\nYour Cart:\n${data.cart_items.map(item => `- ${item.title || item.name} x${item.quantity}: ${formatCurrency(item.price * item.quantity, data.cart_currency)}`).join('\\n')}\n\nTotal: ${formatCurrency(total, data.cart_currency)}\n\n${template.cta_text}: ${data.abandoned_url}${data.discount_code ? `?discount=${data.discount_code}` : ''}\n\n---\nQuestions? Reply to this email.\n`;\n\nreturn {\n  ...data,\n  subject: data.subject_override || template.subject,\n  html_body: htmlBody,\n  text_body: textBody,\n  preheader: template.preheader\n};"
+      },
+      "id": "build-email-content",
+      "name": "Build Email Content",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1140, 200]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.resend.com/emails",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"from\": \"{{ $env.EMAIL_FROM_ADDRESS }}\",\n  \"to\": [\"{{ $json.to_email }}\"],\n  \"subject\": \"{{ $json.subject }}\",\n  \"html\": {{ JSON.stringify($json.html_body) }},\n  \"text\": {{ JSON.stringify($json.text_body) }},\n  \"headers\": {\n    \"X-Entity-Ref-ID\": \"{{ $json.case_id }}\"\n  },\n  \"tags\": [\n    { \"name\": \"case_id\", \"value\": \"{{ $json.case_id }}\" },\n    { \"name\": \"template\", \"value\": \"{{ $json.template_type }}\" },\n    { \"name\": \"platform\", \"value\": \"{{ $json.source_platform }}\" }\n  ]\n}",
+        "options": {}
+      },
+      "id": "send-via-resend",
+      "name": "Send via Resend",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1360, 200],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "RESEND_API_KEY_ID",
+          "name": "Resend API Key"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT public.record_touchpoint(\n  '{{ $('Validate Input').item.json.case_id }}'::UUID,\n  'email',\n  '{{ $('Validate Input').item.json.template_type }}',\n  '{{ $('Build Email Content').item.json.subject.replace(/'/g, \"''\") }}',\n  '{{ $('Build Email Content').item.json.preheader.replace(/'/g, \"''\") }}',\n  {{ $('Validate Input').item.json.discount_code ? \"'\" + $('Validate Input').item.json.discount_code + \"'\" : 'NULL' }},\n  {{ $('Validate Input').item.json.discount_percent || 'NULL' }},\n  '{{ $json.id }}',\n  '{{ $('Validate Input').item.json.template_type }}'\n) as result",
+        "options": {}
+      },
+      "id": "record-touchpoint",
+      "name": "Record Touchpoint",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1580, 200],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"success\": true,\n  \"message_id\": \"{{ $('Send via Resend').item.json.id }}\",\n  \"touchpoint_id\": \"{{ $json.result.touchpoint_id }}\",\n  \"channel\": \"email\",\n  \"template\": \"{{ $('Validate Input').item.json.template_type }}\"\n}",
+        "options": {}
+      },
+      "id": "respond-success",
+      "name": "Respond Success",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1800, 200]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"success\": false,\n  \"reason\": \"contact_limit_reached\",\n  \"details\": {{ JSON.stringify($json.result) }}\n}",
+        "options": {
+          "responseCode": 429
+        }
+      },
+      "id": "respond-rate-limited",
+      "name": "Respond Rate Limited",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1140, 400]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"success\": false,\n  \"error\": \"{{ $json.message || 'Unknown error' }}\"\n}",
+        "options": {
+          "responseCode": 500
+        }
+      },
+      "id": "respond-error",
+      "name": "Respond Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1580, 400]
+    }
+  ],
+  "connections": {
+    "Email Request Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate Input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Input": {
+      "main": [
+        [
+          {
+            "node": "Check Contact Allowed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Contact Allowed": {
+      "main": [
+        [
+          {
+            "node": "Contact Allowed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Contact Allowed?": {
+      "main": [
+        [
+          {
+            "node": "Build Email Content",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Rate Limited",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Email Content": {
+      "main": [
+        [
+          {
+            "node": "Send via Resend",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send via Resend": {
+      "main": [
+        [
+          {
+            "node": "Record Touchpoint",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record Touchpoint": {
+      "main": [
+        [
+          {
+            "node": "Respond Success",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "Revenue Recovery Engine"
+    },
+    {
+      "name": "Phase 1"
+    },
+    {
+      "name": "Channel"
+    },
+    {
+      "name": "Email"
+    }
+  ],
+  "triggerCount": 0,
+  "pinData": {},
+  "notes": "## Email Channel Workflow (Resend)\n\n### Setup Instructions:\n1. Create a Resend account at https://resend.com\n2. Get your API key from Resend dashboard\n3. Create an HTTP Header Auth credential in n8n:\n   - Header Name: Authorization\n   - Header Value: Bearer YOUR_RESEND_API_KEY\n\n### Environment Variables Required:\n- EMAIL_FROM_ADDRESS: Your verified sender address (e.g., 'Your Store <noreply@yourstore.com>')\n\n### Template Types:\n- reminder_1: First gentle reminder (1 hour after abandonment)\n- reminder_2: Second reminder with discount (24 hours)\n- final_chance: Urgency email (48 hours)\n- payment_failed: Payment failure notification\n\n### Request Payload:\n```json\n{\n  \"case_id\": \"uuid\",\n  \"customer_id\": \"uuid\",\n  \"customer_email\": \"customer@example.com\",\n  \"customer_name\": \"John\",\n  \"template_type\": \"reminder_1\",\n  \"cart_value\": 199.99,\n  \"cart_currency\": \"EUR\",\n  \"cart_items\": [...],\n  \"abandoned_url\": \"https://...\",\n  \"discount_code\": \"SAVE10\",\n  \"discount_percent\": 10\n}\n```"
+}

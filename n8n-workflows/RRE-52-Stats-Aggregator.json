@@ -1,0 +1,390 @@
+{
+  "name": "RRE-52-Stats-Aggregator",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 1 * * *"
+            }
+          ]
+        }
+      },
+      "id": "schedule-trigger",
+      "name": "Nightly at 1 AM",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [260, 300],
+      "notes": "Runs nightly at 1 AM to aggregate previous day's stats"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Calculate the date to aggregate (yesterday)\nconst yesterday = new Date();\nyesterday.setDate(yesterday.getDate() - 1);\nyesterday.setHours(0, 0, 0, 0);\n\nconst startOfDay = yesterday.toISOString();\nconst endOfDay = new Date(yesterday.getTime() + 24 * 60 * 60 * 1000 - 1).toISOString();\n\nreturn {\n  stat_date: yesterday.toISOString().split('T')[0],\n  start_timestamp: startOfDay,\n  end_timestamp: endOfDay\n};"
+      },
+      "id": "calculate-date",
+      "name": "Calculate Date Range",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Count abandoned carts created yesterday\nSELECT \n  COUNT(*) as carts_abandoned,\n  COALESCE(SUM(cart_value), 0) as carts_value\nFROM recovery_cases\nWHERE created_at >= '{{ $json.start_timestamp }}'\n  AND created_at < '{{ $json.end_timestamp }}'\n  AND case_type IN ('abandoned_cart', 'browse_abandonment');",
+        "options": {}
+      },
+      "id": "count-abandoned-carts",
+      "name": "Count Abandoned Carts",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [700, 100],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Count recovery attempts and successes\nSELECT \n  COUNT(*) as recoveries_attempted,\n  COUNT(*) FILTER (WHERE status = 'recovered') as recoveries_successful,\n  COALESCE(SUM(recovered_order_value) FILTER (WHERE status = 'recovered'), 0) as recovered_revenue\nFROM recovery_cases\nWHERE (recovered_at >= '{{ $('Calculate Date Range').item.json.start_timestamp }}'\n  AND recovered_at < '{{ $('Calculate Date Range').item.json.end_timestamp }}')\n  OR (created_at >= '{{ $('Calculate Date Range').item.json.start_timestamp }}'\n  AND created_at < '{{ $('Calculate Date Range').item.json.end_timestamp }}'\n  AND current_step > 0);",
+        "options": {}
+      },
+      "id": "count-recoveries",
+      "name": "Count Recoveries",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [700, 300],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Count email touchpoints\nSELECT \n  COUNT(*) FILTER (WHERE action_type = 'sent') as emails_sent,\n  COUNT(*) FILTER (WHERE action_type = 'opened') as emails_opened,\n  COUNT(*) FILTER (WHERE action_type = 'clicked') as emails_clicked\nFROM touchpoints\nWHERE channel = 'email'\n  AND created_at >= '{{ $('Calculate Date Range').item.json.start_timestamp }}'\n  AND created_at < '{{ $('Calculate Date Range').item.json.end_timestamp }}';",
+        "options": {}
+      },
+      "id": "count-emails",
+      "name": "Count Email Stats",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [700, 500],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Count SMS touchpoints\nSELECT \n  COUNT(*) as sms_sent\nFROM touchpoints\nWHERE channel = 'sms'\n  AND action_type = 'sent'\n  AND created_at >= '{{ $('Calculate Date Range').item.json.start_timestamp }}'\n  AND created_at < '{{ $('Calculate Date Range').item.json.end_timestamp }}';",
+        "options": {}
+      },
+      "id": "count-sms",
+      "name": "Count SMS Stats",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [700, 700],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Count discount codes\nSELECT \n  COUNT(*) as discounts_issued,\n  COUNT(*) FILTER (WHERE is_used = true) as discounts_redeemed\nFROM discount_codes\nWHERE created_at >= '{{ $('Calculate Date Range').item.json.start_timestamp }}'\n  AND created_at < '{{ $('Calculate Date Range').item.json.end_timestamp }}';",
+        "options": {}
+      },
+      "id": "count-discounts",
+      "name": "Count Discount Stats",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [700, 900],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Combine all stats\nconst dateRange = $('Calculate Date Range').item.json;\nconst carts = $('Count Abandoned Carts').item.json;\nconst recoveries = $('Count Recoveries').item.json;\nconst emails = $('Count Email Stats').item.json;\nconst sms = $('Count SMS Stats').item.json;\nconst discounts = $('Count Discount Stats').item.json;\n\nreturn {\n  stat_date: dateRange.stat_date,\n  carts_abandoned: parseInt(carts.carts_abandoned) || 0,\n  carts_value: parseFloat(carts.carts_value) || 0,\n  recoveries_attempted: parseInt(recoveries.recoveries_attempted) || 0,\n  recoveries_successful: parseInt(recoveries.recoveries_successful) || 0,\n  recovered_revenue: parseFloat(recoveries.recovered_revenue) || 0,\n  emails_sent: parseInt(emails.emails_sent) || 0,\n  emails_opened: parseInt(emails.emails_opened) || 0,\n  emails_clicked: parseInt(emails.emails_clicked) || 0,\n  sms_sent: parseInt(sms.sms_sent) || 0,\n  discounts_issued: parseInt(discounts.discounts_issued) || 0,\n  discounts_redeemed: parseInt(discounts.discounts_redeemed) || 0\n};"
+      },
+      "id": "combine-stats",
+      "name": "Combine Stats",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [920, 500]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Upsert daily stats\nINSERT INTO daily_revenue_stats (\n  stat_date,\n  carts_abandoned,\n  carts_value,\n  recoveries_attempted,\n  recoveries_successful,\n  recovered_revenue,\n  emails_sent,\n  emails_opened,\n  emails_clicked,\n  sms_sent,\n  discounts_issued,\n  discounts_redeemed\n)\nVALUES (\n  '{{ $json.stat_date }}',\n  {{ $json.carts_abandoned }},\n  {{ $json.carts_value }},\n  {{ $json.recoveries_attempted }},\n  {{ $json.recoveries_successful }},\n  {{ $json.recovered_revenue }},\n  {{ $json.emails_sent }},\n  {{ $json.emails_opened }},\n  {{ $json.emails_clicked }},\n  {{ $json.sms_sent }},\n  {{ $json.discounts_issued }},\n  {{ $json.discounts_redeemed }}\n)\nON CONFLICT (stat_date)\nDO UPDATE SET\n  carts_abandoned = EXCLUDED.carts_abandoned,\n  carts_value = EXCLUDED.carts_value,\n  recoveries_attempted = EXCLUDED.recoveries_attempted,\n  recoveries_successful = EXCLUDED.recoveries_successful,\n  recovered_revenue = EXCLUDED.recovered_revenue,\n  emails_sent = EXCLUDED.emails_sent,\n  emails_opened = EXCLUDED.emails_opened,\n  emails_clicked = EXCLUDED.emails_clicked,\n  sms_sent = EXCLUDED.sms_sent,\n  discounts_issued = EXCLUDED.discounts_issued,\n  discounts_redeemed = EXCLUDED.discounts_redeemed,\n  updated_at = NOW()\nRETURNING *;",
+        "options": {}
+      },
+      "id": "upsert-stats",
+      "name": "Upsert Daily Stats",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1140, 500],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Expire old active cases\nUPDATE recovery_cases\nSET status = 'expired'\nWHERE status = 'active'\n  AND expires_at < NOW()\nRETURNING id;",
+        "options": {}
+      },
+      "id": "expire-old-cases",
+      "name": "Expire Old Cases",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1140, 700],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Close abandoned chatbot sessions (no activity in 24h)\nUPDATE chatbot_sessions\nSET \n  status = 'closed',\n  resolution_type = 'abandoned',\n  ended_at = NOW()\nWHERE status = 'active'\n  AND updated_at < NOW() - INTERVAL '24 hours'\nRETURNING id;",
+        "options": {}
+      },
+      "id": "close-chatbot-sessions",
+      "name": "Close Stale Chatbot Sessions",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1140, 900],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Calculate and update monthly stats\nINSERT INTO monthly_revenue_stats (\n  stat_month,\n  total_carts_abandoned,\n  total_carts_value,\n  total_recoveries,\n  total_recovered_revenue,\n  avg_recovery_rate,\n  total_emails_sent,\n  avg_email_open_rate,\n  total_sms_sent\n)\nSELECT \n  DATE_TRUNC('month', stat_date) as stat_month,\n  SUM(carts_abandoned) as total_carts_abandoned,\n  SUM(carts_value) as total_carts_value,\n  SUM(recoveries_successful) as total_recoveries,\n  SUM(recovered_revenue) as total_recovered_revenue,\n  ROUND(\n    (SUM(recoveries_successful)::DECIMAL / NULLIF(SUM(recoveries_attempted), 0)) * 100,\n    2\n  ) as avg_recovery_rate,\n  SUM(emails_sent) as total_emails_sent,\n  ROUND(\n    (SUM(emails_opened)::DECIMAL / NULLIF(SUM(emails_sent), 0)) * 100,\n    2\n  ) as avg_email_open_rate,\n  SUM(sms_sent) as total_sms_sent\nFROM daily_revenue_stats\nWHERE stat_date >= DATE_TRUNC('month', CURRENT_DATE)\nGROUP BY DATE_TRUNC('month', stat_date)\nON CONFLICT (stat_month)\nDO UPDATE SET\n  total_carts_abandoned = EXCLUDED.total_carts_abandoned,\n  total_carts_value = EXCLUDED.total_carts_value,\n  total_recoveries = EXCLUDED.total_recoveries,\n  total_recovered_revenue = EXCLUDED.total_recovered_revenue,\n  avg_recovery_rate = EXCLUDED.avg_recovery_rate,\n  total_emails_sent = EXCLUDED.total_emails_sent,\n  avg_email_open_rate = EXCLUDED.avg_email_open_rate,\n  total_sms_sent = EXCLUDED.total_sms_sent,\n  updated_at = NOW()\nRETURNING *;",
+        "options": {}
+      },
+      "id": "update-monthly-stats",
+      "name": "Update Monthly Stats",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1360, 500],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Log aggregation result\nconst dailyStats = $('Upsert Daily Stats').item.json;\nconst expiredCases = $('Expire Old Cases').all();\nconst closedSessions = $('Close Stale Chatbot Sessions').all();\nconst monthlyStats = $('Update Monthly Stats').item?.json || {};\n\nreturn {\n  status: 'aggregation_complete',\n  stat_date: dailyStats.stat_date,\n  daily_stats: {\n    carts_abandoned: dailyStats.carts_abandoned,\n    recovered_revenue: dailyStats.recovered_revenue,\n    recovery_rate: dailyStats.recoveries_attempted > 0 \n      ? ((dailyStats.recoveries_successful / dailyStats.recoveries_attempted) * 100).toFixed(1) + '%'\n      : '0%'\n  },\n  cleanup: {\n    expired_cases: expiredCases.length,\n    closed_sessions: closedSessions.length\n  },\n  monthly_total: monthlyStats.total_recovered_revenue || 0,\n  timestamp: new Date().toISOString()\n};"
+      },
+      "id": "log-result",
+      "name": "Log Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1580, 500]
+    }
+  ],
+  "connections": {
+    "Nightly at 1 AM": {
+      "main": [
+        [
+          {
+            "node": "Calculate Date Range",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Calculate Date Range": {
+      "main": [
+        [
+          {
+            "node": "Count Abandoned Carts",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Count Recoveries",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Count Email Stats",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Count SMS Stats",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Count Discount Stats",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Count Abandoned Carts": {
+      "main": [
+        [
+          {
+            "node": "Combine Stats",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Count Recoveries": {
+      "main": [
+        [
+          {
+            "node": "Combine Stats",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Count Email Stats": {
+      "main": [
+        [
+          {
+            "node": "Combine Stats",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Count SMS Stats": {
+      "main": [
+        [
+          {
+            "node": "Combine Stats",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Count Discount Stats": {
+      "main": [
+        [
+          {
+            "node": "Combine Stats",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Combine Stats": {
+      "main": [
+        [
+          {
+            "node": "Upsert Daily Stats",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upsert Daily Stats": {
+      "main": [
+        [
+          {
+            "node": "Expire Old Cases",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Expire Old Cases": {
+      "main": [
+        [
+          {
+            "node": "Close Stale Chatbot Sessions",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Close Stale Chatbot Sessions": {
+      "main": [
+        [
+          {
+            "node": "Update Monthly Stats",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update Monthly Stats": {
+      "main": [
+        [
+          {
+            "node": "Log Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "Revenue Recovery Engine"
+    },
+    {
+      "name": "Phase 4"
+    },
+    {
+      "name": "Analytics"
+    },
+    {
+      "name": "Maintenance"
+    }
+  ],
+  "triggerCount": 0,
+  "pinData": {},
+  "notes": "## Nightly Stats Aggregator\n\n### Schedule:\nRuns nightly at 1:00 AM (server timezone)\n\n### Functions:\n\n**1. Daily Stats Aggregation:**\n- Counts abandoned carts and value\n- Counts recovery attempts and successes\n- Counts recovered revenue\n- Aggregates email metrics (sent, opened, clicked)\n- Aggregates SMS sent\n- Counts discount codes issued/redeemed\n\n**2. Cleanup Tasks:**\n- Expires old active cases past their expires_at\n- Closes stale chatbot sessions (inactive 24h+)\n\n**3. Monthly Rollup:**\n- Updates monthly_revenue_stats table\n- Calculates running totals for the month\n- Computes average rates\n\n### Tables Updated:\n- `daily_revenue_stats` - Upserts daily row\n- `monthly_revenue_stats` - Updates monthly totals\n- `recovery_cases` - Sets expired status\n- `chatbot_sessions` - Closes abandoned sessions\n\n### Why 1 AM?\n- Low traffic period\n- After all previous day's events settled\n- Before daily digest (9 AM)\n\n### Manual Trigger:\nThe workflow can be manually triggered to backfill stats for a specific date by modifying the Calculate Date Range node."
+}

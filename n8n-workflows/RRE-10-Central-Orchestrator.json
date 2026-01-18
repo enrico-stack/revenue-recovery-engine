@@ -1,0 +1,483 @@
+{
+  "name": "RRE-10-Central-Orchestrator",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "recovery-orchestrator",
+        "authentication": "headerAuth",
+        "options": {
+          "responseMode": "responseNode"
+        }
+      },
+      "id": "webhook-trigger",
+      "name": "Recovery Event Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [260, 300],
+      "webhookId": "recovery-orchestrator"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Validate and normalize incoming event\nconst input = $input.first().json;\n\n// Required fields\nif (!input.event_type) {\n  throw new Error('Missing required field: event_type');\n}\n\nif (!input.source_platform) {\n  throw new Error('Missing required field: source_platform');\n}\n\n// Normalize the event\nconst event = {\n  event_type: input.event_type, // 'abandoned_cart', 'payment_failure', 'browse_abandonment'\n  source_platform: input.source_platform, // 'shopify', 'woocommerce', 'stripe', 'website'\n  source_event_id: input.source_event_id || input.cart_id || input.checkout_id || input.invoice_id,\n  \n  // Customer identifiers\n  customer: {\n    email: input.email || input.customer?.email,\n    phone: input.phone || input.customer?.phone,\n    first_name: input.first_name || input.customer?.first_name,\n    last_name: input.last_name || input.customer?.last_name,\n    shopify_customer_id: input.shopify_customer_id || input.customer?.id?.toString(),\n    woocommerce_customer_id: input.woocommerce_customer_id,\n    stripe_customer_id: input.stripe_customer_id\n  },\n  \n  // Cart/Order data\n  cart_value: parseFloat(input.cart_value || input.total_price || input.amount || 0),\n  cart_currency: input.currency || input.cart_currency || 'EUR',\n  cart_data: input.cart_data || input.line_items || input.items || [],\n  \n  // Additional context\n  abandoned_url: input.abandoned_url || input.checkout_url,\n  metadata: input.metadata || {}\n};\n\n// Validate we have at least one customer identifier\nif (!event.customer.email && !event.customer.phone && \n    !event.customer.shopify_customer_id && \n    !event.customer.woocommerce_customer_id) {\n  throw new Error('At least one customer identifier required (email, phone, or platform ID)');\n}\n\nreturn event;"
+      },
+      "id": "validate-event",
+      "name": "Validate & Normalize Event",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.N8N_WEBHOOK_BASE_URL }}/webhook/customer-lookup",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.customer) }}",
+        "options": {}
+      },
+      "id": "customer-lookup",
+      "name": "Call Customer Lookup",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [700, 300],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "N8N_INTERNAL_AUTH_ID",
+          "name": "n8n Internal Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT public.create_recovery_case(\n  '{{ $json.customer_id }}'::UUID,\n  '{{ $('Validate & Normalize Event').item.json.event_type }}',\n  '{{ $('Validate & Normalize Event').item.json.source_platform }}',\n  '{{ $('Validate & Normalize Event').item.json.source_event_id }}',\n  '{{ JSON.stringify($('Validate & Normalize Event').item.json.cart_data).replace(/'/g, \"''\") }}'::JSONB,\n  {{ $('Validate & Normalize Event').item.json.cart_value }},\n  '{{ $('Validate & Normalize Event').item.json.cart_currency }}'\n) as result",
+        "options": {}
+      },
+      "id": "create-recovery-case",
+      "name": "Create Recovery Case",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [920, 300],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Process the recovery case creation result\nconst result = $input.first().json.result;\nconst event = $('Validate & Normalize Event').item.json;\nconst customer = $('Call Customer Lookup').item.json;\n\nif (!result.success) {\n  // Case not created (duplicate or rate limited)\n  return {\n    success: false,\n    reason: result.reason,\n    message: result.message,\n    existing_case_id: result.existing_case_id,\n    action: 'skipped'\n  };\n}\n\n// Case created successfully\nreturn {\n  success: true,\n  case_id: result.case_id,\n  sequence_type: result.sequence_type,\n  recovery_score: parseFloat(result.recovery_score),\n  next_action_at: result.next_action_at,\n  \n  // Full context for routing\n  customer: customer.customer,\n  event_type: event.event_type,\n  source_platform: event.source_platform,\n  cart_value: event.cart_value,\n  cart_currency: event.cart_currency,\n  abandoned_url: event.abandoned_url,\n  \n  // Routing decision\n  route_to: result.sequence_type === 'vip' ? 'vip_sequence' : \n            result.sequence_type === 'payment_failure' ? 'payment_sequence' :\n            'standard_sequence'\n};"
+      },
+      "id": "process-case-result",
+      "name": "Process Case Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1140, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "case-created",
+              "leftValue": "={{ $json.success }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-case-created",
+      "name": "Case Created?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1360, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "is-vip",
+              "leftValue": "={{ $json.sequence_type }}",
+              "rightValue": "vip",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "route-vip",
+      "name": "Is VIP?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1580, 200]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "is-payment",
+              "leftValue": "={{ $json.sequence_type }}",
+              "rightValue": "payment_failure",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "route-payment",
+      "name": "Is Payment Failure?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1800, 300]
+    },
+    {
+      "parameters": {
+        "operation": "upsert",
+        "schema": "public",
+        "table": "daily_revenue_stats",
+        "columnToMatchOn": "stat_date",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "stat_date": "={{ $today.format('yyyy-MM-dd') }}",
+            "total_abandoned_carts": "={{ $json.event_type === 'abandoned_cart' ? 1 : 0 }}",
+            "total_payment_failures": "={{ $json.event_type === 'payment_failure' ? 1 : 0 }}",
+            "total_browse_abandonments": "={{ $json.event_type === 'browse_abandonment' ? 1 : 0 }}",
+            "abandoned_cart_value": "={{ $json.event_type === 'abandoned_cart' ? $json.cart_value : 0 }}",
+            "payment_failure_value": "={{ $json.event_type === 'payment_failure' ? $json.cart_value : 0 }}",
+            "recoveries_attempted": 1
+          }
+        },
+        "options": {}
+      },
+      "id": "update-daily-stats",
+      "name": "Update Daily Stats",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1580, 500],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.N8N_WEBHOOK_BASE_URL }}/webhook/vip-sequence",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "timeout": 5000
+        }
+      },
+      "id": "trigger-vip-sequence",
+      "name": "Trigger VIP Sequence",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1800, 100],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "N8N_INTERNAL_AUTH_ID",
+          "name": "n8n Internal Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.N8N_WEBHOOK_BASE_URL }}/webhook/payment-sequence",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "timeout": 5000
+        }
+      },
+      "id": "trigger-payment-sequence",
+      "name": "Trigger Payment Sequence",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2020, 200],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "N8N_INTERNAL_AUTH_ID",
+          "name": "n8n Internal Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.N8N_WEBHOOK_BASE_URL }}/webhook/standard-sequence",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "timeout": 5000
+        }
+      },
+      "id": "trigger-standard-sequence",
+      "name": "Trigger Standard Sequence",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2020, 400],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "N8N_INTERNAL_AUTH_ID",
+          "name": "n8n Internal Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { success: true, case_id: $('Process Case Result').item.json.case_id, sequence: $('Process Case Result').item.json.sequence_type, message: 'Recovery case created and sequence initiated' } }}",
+        "options": {}
+      },
+      "id": "respond-success",
+      "name": "Respond Success",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [2240, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { success: false, reason: $json.reason, message: $json.message, existing_case_id: $json.existing_case_id } }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "respond-skipped",
+      "name": "Respond Skipped",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1580, 700]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { success: false, error: $json.message || 'Unknown error' } }}",
+        "options": {
+          "responseCode": 400
+        }
+      },
+      "id": "respond-error",
+      "name": "Respond Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [700, 500]
+    }
+  ],
+  "connections": {
+    "Recovery Event Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate & Normalize Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate & Normalize Event": {
+      "main": [
+        [
+          {
+            "node": "Call Customer Lookup",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Call Customer Lookup": {
+      "main": [
+        [
+          {
+            "node": "Create Recovery Case",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Recovery Case": {
+      "main": [
+        [
+          {
+            "node": "Process Case Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Process Case Result": {
+      "main": [
+        [
+          {
+            "node": "Check Case Created?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Case Created?": {
+      "main": [
+        [
+          {
+            "node": "Route VIP?",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Update Daily Stats",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Skipped",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route VIP?": {
+      "main": [
+        [
+          {
+            "node": "Trigger VIP Sequence",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Is Payment Failure?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Payment Failure?": {
+      "main": [
+        [
+          {
+            "node": "Trigger Payment Sequence",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Trigger Standard Sequence",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Trigger VIP Sequence": {
+      "main": [
+        [
+          {
+            "node": "Respond Success",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Trigger Payment Sequence": {
+      "main": [
+        [
+          {
+            "node": "Respond Success",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Trigger Standard Sequence": {
+      "main": [
+        [
+          {
+            "node": "Respond Success",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "RRE-Error-Handler"
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "Revenue Recovery Engine"
+    },
+    {
+      "name": "Phase 1"
+    },
+    {
+      "name": "Core"
+    }
+  ],
+  "triggerCount": 0,
+  "pinData": {}
+}
