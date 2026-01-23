@@ -198,7 +198,7 @@ CREATE TABLE public.chatbot_sessions (
     ended_at TIMESTAMPTZ,
 
     -- AI Metrics
-    ai_model TEXT DEFAULT 'gpt-4',
+    ai_model TEXT DEFAULT 'gpt-5-mini',
     total_tokens INTEGER DEFAULT 0,
 
     metadata JSONB DEFAULT '{}',

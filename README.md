@@ -14,7 +14,7 @@ The Revenue Recovery Engine is a complete solution for recovering abandoned shop
 ## Key Features
 
 ### Core Recovery Engine
-- **AI Scoring Engine** - GPT-4 powered analysis of recovery potential (0-100 score)
+- **AI Scoring Engine** - GPT-5-mini powered analysis of recovery potential (0-100 score)
 - **Smart Sequencing** - Adaptive touchpoint timing based on customer behavior
 - **Multi-Channel Outreach** - Email, SMS, WhatsApp with channel preference learning
 - **Dynamic Discounts** - Escalating offers based on cart value and customer history
@@ -91,7 +91,7 @@ The Revenue Recovery Engine is a complete solution for recovering abandoned shop
 |----|------|---------|---------|
 | RRE-10 | Case Creator | Event | Create recovery cases from carts |
 | RRE-11 | Duplicate Checker | Event | Prevent duplicate cases |
-| RRE-12 | AI Scoring Engine | Event | GPT-4 recovery scoring |
+| RRE-12 | AI Scoring Engine | Event | GPT-5-mini recovery scoring |
 | RRE-13 | Priority Router | Event | Route cases by score/value |
 
 ### Sequence Layer (RRE-20 to RRE-21)

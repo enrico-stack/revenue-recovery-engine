@@ -198,7 +198,7 @@ Response:
 
 ### AI Enhancement
 
-Recommendations are enhanced with GPT-4 to generate compelling copy:
+Recommendations are enhanced with GPT-5-mini to generate compelling copy:
 
 ```
 Customer has these items in cart: ["Blue T-Shirt", "Black Jeans"]

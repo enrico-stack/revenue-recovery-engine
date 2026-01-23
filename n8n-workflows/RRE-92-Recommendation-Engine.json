@@ -152,7 +152,7 @@
     },
     {
       "parameters": {
-        "model": "gpt-4o-mini",
+        "model": "gpt-5-mini",
         "options": {
           "temperature": 0.7,
           "maxTokens": 500
@@ -184,7 +184,7 @@
     },
     {
       "parameters": {
-        "jsCode": "// Parse AI response and enhance recommendations\nconst data = $('Build Recommendations').first().json;\nconst aiResponse = $input.first().json.message?.content || '';\n\n// Try to parse enhanced reasoning from AI\nlet enhancedReasons = [];\ntry {\n  // AI might return JSON or plain text\n  if (aiResponse.includes('[')) {\n    const match = aiResponse.match(/\\[.*\\]/s);\n    if (match) {\n      enhancedReasons = JSON.parse(match[0]);\n    }\n  }\n} catch (e) {\n  // Use original reasoning if parsing fails\n}\n\n// Update recommendations with AI reasoning if available\nconst recommendations = data.recommendations.map((rec, i) => ({\n  ...rec,\n  ai_reasoning: enhancedReasons[i] || rec.reasoning\n}));\n\nreturn {\n  json: {\n    case_id: data.case_id,\n    merchant_id: data.merchant_id,\n    customer_id: data.customer_id,\n    original_cart_items: data.cart_products,\n    original_cart_total: data.cart_total,\n    recommendations: recommendations,\n    ai_model: 'gpt-4o-mini',\n    ai_reasoning: aiResponse\n  }\n};"
+        "jsCode": "// Parse AI response and enhance recommendations\nconst data = $('Build Recommendations').first().json;\nconst aiResponse = $input.first().json.message?.content || '';\n\n// Try to parse enhanced reasoning from AI\nlet enhancedReasons = [];\ntry {\n  // AI might return JSON or plain text\n  if (aiResponse.includes('[')) {\n    const match = aiResponse.match(/\\[.*\\]/s);\n    if (match) {\n      enhancedReasons = JSON.parse(match[0]);\n    }\n  }\n} catch (e) {\n  // Use original reasoning if parsing fails\n}\n\n// Update recommendations with AI reasoning if available\nconst recommendations = data.recommendations.map((rec, i) => ({\n  ...rec,\n  ai_reasoning: enhancedReasons[i] || rec.reasoning\n}));\n\nreturn {\n  json: {\n    case_id: data.case_id,\n    merchant_id: data.merchant_id,\n    customer_id: data.customer_id,\n    original_cart_items: data.cart_products,\n    original_cart_total: data.cart_total,\n    recommendations: recommendations,\n    ai_model: 'gpt-5-mini',\n    ai_reasoning: aiResponse\n  }\n};"
       },
       "id": "code-finalize",
       "name": "Finalize Recommendations",

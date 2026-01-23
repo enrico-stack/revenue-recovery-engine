@@ -3,7 +3,7 @@
 ## Overview
 
 Phase 3 adds intelligent, AI-powered features:
-- GPT-4o-based recovery scoring with intent analysis
+- GPT-5-mini-based recovery scoring with intent analysis
 - AI-powered chatbot for objection handling
 - Intelligent case routing based on AI insights
 - VIP alerts for high-value cases
@@ -11,7 +11,7 @@ Phase 3 adds intelligent, AI-powered features:
 ## Prerequisites
 
 - Phase 1 and Phase 2 completed and working
-- OpenAI API account with GPT-4o access
+- OpenAI API account with GPT-5-mini access
 - Telegram Bot (for chatbot escalation alerts)
 - Slack Workspace (for VIP alerts)
 
@@ -443,7 +443,7 @@ GROUP BY resolution_type;
 ### AI Scoring Not Working
 
 1. Verify OpenAI API key is valid
-2. Check you have GPT-4o access (not just GPT-4)
+2. Check you have GPT-5-mini access
 3. Review n8n execution logs for API errors
 4. Check rate limits in OpenAI dashboard
 
@@ -474,7 +474,7 @@ GROUP BY resolution_type;
 
 ### OpenAI API Costs (approximate):
 
-| Operation | Tokens | Cost (GPT-4o) |
+| Operation | Tokens | Cost (GPT-5-mini) |
 |-----------|--------|---------------|
 | AI Scoring | ~1,500 | ~$0.015 |
 | Chatbot Message | ~800 | ~$0.008 |

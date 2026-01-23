@@ -21,7 +21,7 @@ ON public.recovery_cases(ai_processed_at) WHERE ai_processed_at IS NOT NULL;
 -- Add columns for chatbot integration
 -- ============================================
 ALTER TABLE public.chatbot_sessions
-ADD COLUMN IF NOT EXISTS ai_model_used TEXT DEFAULT 'gpt-4o',
+ADD COLUMN IF NOT EXISTS ai_model_used TEXT DEFAULT 'gpt-5-mini',
 ADD COLUMN IF NOT EXISTS total_messages INTEGER DEFAULT 0,
 ADD COLUMN IF NOT EXISTS discount_codes_issued JSONB DEFAULT '[]',
 ADD COLUMN IF NOT EXISTS intents_detected JSONB DEFAULT '[]',
@@ -49,7 +49,7 @@ CREATE TABLE IF NOT EXISTS public.ai_scoring_log (
     reasoning TEXT,
 
     -- Processing metadata
-    model_used TEXT DEFAULT 'gpt-4o',
+    model_used TEXT DEFAULT 'gpt-5-mini',
     processing_time_ms INTEGER,
     tokens_used INTEGER,
 
@@ -72,7 +72,7 @@ CREATE OR REPLACE FUNCTION public.log_ai_scoring(
     p_case_id UUID,
     p_customer_id UUID,
     p_scoring_result JSONB,
-    p_model_used TEXT DEFAULT 'gpt-4o',
+    p_model_used TEXT DEFAULT 'gpt-5-mini',
     p_processing_time_ms INTEGER DEFAULT NULL,
     p_tokens_used INTEGER DEFAULT NULL
 )
