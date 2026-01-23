@@ -19,7 +19,7 @@
     },
     {
       "parameters": {
-        "jsCode": "// Validate and prepare scoring request\nconst input = $input.first().json;\n\nif (!input.case_id && !input.customer_id) {\n  throw new Error('Missing case_id or customer_id');\n}\n\nreturn {\n  case_id: input.case_id,\n  customer_id: input.customer_id,\n  \n  // Customer profile\n  customer: {\n    email: input.customer?.email,\n    tier: input.customer?.tier || 'standard',\n    lifetime_value: parseFloat(input.customer?.lifetime_value) || 0,\n    total_orders: input.customer?.total_orders || 0,\n    total_recoveries: input.customer?.total_recoveries || 0,\n    days_since_last_order: input.customer?.days_since_last_order,\n    email_engagement: input.customer?.email_engagement || 'unknown', // 'high', 'medium', 'low', 'unknown'\n  },\n  \n  // Cart/Event data\n  event_type: input.event_type || 'abandoned_cart',\n  cart_value: parseFloat(input.cart_value) || 0,\n  cart_currency: input.cart_currency || 'EUR',\n  cart_items: input.cart_items || [],\n  item_count: (input.cart_items || []).length,\n  \n  // Context\n  hours_since_event: input.hours_since_event || 0,\n  touchpoints_sent: input.touchpoints_sent || 0,\n  previous_recovery_attempts: input.previous_recovery_attempts || 0,\n  \n  // Payment failure specific\n  failure_code: input.failure_code,\n  is_subscription: input.is_subscription || false\n};"
+        "jsCode": "// Validate and prepare scoring request\nconst input = $input.first().json;\n\nif (!input.case_id && !input.customer_id) {\n  throw new Error('Missing case_id or customer_id');\n}\n\n// Get merchant_id from input or header\nconst merchant_id = input.merchant_id || input.headers?.['x-merchant-id'];\nif (!merchant_id) {\n  throw new Error('Missing merchant_id');\n}\n\nreturn {\n  case_id: input.case_id,\n  customer_id: input.customer_id,\n  merchant_id: merchant_id,\n  \n  // Customer profile\n  customer: {\n    email: input.customer?.email,\n    tier: input.customer?.tier || 'standard',\n    lifetime_value: parseFloat(input.customer?.lifetime_value) || 0,\n    total_orders: input.customer?.total_orders || 0,\n    total_recoveries: input.customer?.total_recoveries || 0,\n    days_since_last_order: input.customer?.days_since_last_order,\n    email_engagement: input.customer?.email_engagement || 'unknown', // 'high', 'medium', 'low', 'unknown'\n  },\n  \n  // Cart/Event data\n  event_type: input.event_type || 'abandoned_cart',\n  cart_value: parseFloat(input.cart_value) || 0,\n  cart_currency: input.cart_currency || 'EUR',\n  cart_items: input.cart_items || [],\n  item_count: (input.cart_items || []).length,\n  \n  // Context\n  hours_since_event: input.hours_since_event || 0,\n  touchpoints_sent: input.touchpoints_sent || 0,\n  previous_recovery_attempts: input.previous_recovery_attempts || 0,\n  \n  // Payment failure specific\n  failure_code: input.failure_code,\n  is_subscription: input.is_subscription || false\n};"
       },
       "id": "validate-input",
       "name": "Validate Input",
@@ -30,11 +30,11 @@
     {
       "parameters": {
         "operation": "executeQuery",
-        "query": "-- Get additional context from database\nSELECT \n  c.tier,\n  c.lifetime_value,\n  c.total_orders,\n  c.total_recoveries,\n  c.email_opt_in,\n  c.sms_opt_in,\n  EXTRACT(DAY FROM NOW() - c.last_order_at) as days_since_last_order,\n  (\n    SELECT COUNT(*) \n    FROM touchpoints t \n    WHERE t.customer_id = c.id \n    AND t.status IN ('opened', 'clicked')\n    AND t.sent_at > NOW() - INTERVAL '90 days'\n  ) as recent_engagements,\n  (\n    SELECT COUNT(*) \n    FROM recovery_cases rc \n    WHERE rc.customer_id = c.id \n    AND rc.status = 'recovered'\n  ) as successful_recoveries,\n  (\n    SELECT AVG(rc.recovered_order_value)\n    FROM recovery_cases rc\n    WHERE rc.customer_id = c.id\n    AND rc.status = 'recovered'\n  ) as avg_recovery_value\nFROM customers c\nWHERE c.id = '{{ $json.customer_id }}'::UUID\n   OR c.email = '{{ $json.customer?.email }}'",
+        "query": "SELECT public.get_merchant_settings('{{ $json.merchant_id }}'::UUID) as settings",
         "options": {}
       },
-      "id": "get-customer-context",
-      "name": "Get Customer Context",
+      "id": "get-merchant-settings",
+      "name": "Get Merchant Settings",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.5,
       "position": [700, 300],
@@ -47,13 +47,41 @@
     },
     {
       "parameters": {
-        "jsCode": "// Merge input with database context and prepare AI prompt\nconst input = $('Validate Input').item.json;\nconst dbContext = $input.first().json;\n\n// Merge customer data\nconst customer = {\n  ...input.customer,\n  tier: dbContext.tier || input.customer.tier,\n  lifetime_value: parseFloat(dbContext.lifetime_value) || input.customer.lifetime_value,\n  total_orders: dbContext.total_orders || input.customer.total_orders,\n  total_recoveries: dbContext.total_recoveries || input.customer.total_recoveries,\n  days_since_last_order: dbContext.days_since_last_order || input.customer.days_since_last_order,\n  recent_engagements: dbContext.recent_engagements || 0,\n  successful_recoveries: dbContext.successful_recoveries || 0,\n  avg_recovery_value: parseFloat(dbContext.avg_recovery_value) || 0,\n  email_opt_in: dbContext.email_opt_in,\n  sms_opt_in: dbContext.sms_opt_in\n};\n\n// Format cart items for AI\nconst cartSummary = input.cart_items.map(item => \n  `${item.title || item.name} (${item.quantity}x @ ${item.price} ${input.cart_currency})`\n).join(', ');\n\n// Build AI prompt\nconst prompt = `You are a recovery scoring AI for an e-commerce platform. Analyze this customer and cart data to predict recovery probability.\n\n## Customer Profile\n- Tier: ${customer.tier}\n- Lifetime Value: ${customer.lifetime_value} EUR\n- Total Orders: ${customer.total_orders}\n- Days Since Last Order: ${customer.days_since_last_order || 'Unknown'}\n- Previous Recovery Attempts: ${input.previous_recovery_attempts}\n- Successful Recoveries: ${customer.successful_recoveries}\n- Recent Email Engagements (90 days): ${customer.recent_engagements}\n- Email Opt-in: ${customer.email_opt_in ? 'Yes' : 'No'}\n- SMS Opt-in: ${customer.sms_opt_in ? 'Yes' : 'No'}\n\n## Current Event\n- Type: ${input.event_type}\n- Cart Value: ${input.cart_value} ${input.cart_currency}\n- Items: ${cartSummary || 'Not specified'}\n- Hours Since Event: ${input.hours_since_event}\n- Touchpoints Already Sent: ${input.touchpoints_sent}\n${input.failure_code ? `- Payment Failure Code: ${input.failure_code}` : ''}\n${input.is_subscription ? '- Is Subscription: Yes' : ''}\n\n## Task\nProvide a JSON response with:\n1. recovery_score: 0-100 probability of recovery\n2. confidence: \"high\", \"medium\", or \"low\"\n3. recommended_strategy: \"aggressive\", \"standard\", \"gentle\", or \"minimal\"\n4. recommended_channels: array of [\"email\", \"sms\", \"whatsapp\", \"chatbot\"] in priority order\n5. recommended_discount: 0-25 (percentage)\n6. key_factors: array of 3-5 most important factors affecting score\n7. objections_likely: array of likely objections [\"price\", \"shipping\", \"timing\", \"product_fit\", \"trust\"]\n8. personalization_hints: array of 2-3 personalization suggestions\n9. urgency_level: \"high\", \"medium\", or \"low\"\n10. reasoning: brief explanation (max 100 words)\n\nRespond ONLY with valid JSON, no other text.`;\n\nreturn {\n  ...input,\n  customer: customer,\n  ai_prompt: prompt\n};"
+        "jsCode": "// Parse merchant settings and prepare for next node\nconst input = $('Validate Input').item.json;\nconst settingsResult = $input.first().json;\n\n// Parse the JSONB settings\nlet settings = {};\ntry {\n  settings = typeof settingsResult.settings === 'string' \n    ? JSON.parse(settingsResult.settings) \n    : settingsResult.settings || {};\n} catch (e) {\n  // Default settings if parsing fails\n  settings = {\n    recovery_mode: 'balanced',\n    max_discount_percent: 20,\n    ai_personalization_enabled: true,\n    ai_tone: 'friendly'\n  };\n}\n\nreturn {\n  ...input,\n  merchant_settings: {\n    recovery_mode: settings.recovery_mode || 'balanced',\n    max_discount_percent: settings.max_discount_percent || 20,\n    min_cart_value: settings.min_cart_value || 0,\n    email_enabled: settings.email_enabled !== false,\n    sms_enabled: settings.sms_enabled === true,\n    whatsapp_enabled: settings.whatsapp_enabled === true,\n    preferred_channel: settings.preferred_channel || 'auto',\n    ai_personalization_enabled: settings.ai_personalization_enabled !== false,\n    ai_tone: settings.ai_tone || 'friendly'\n  }\n};"
+      },
+      "id": "parse-merchant-settings",
+      "name": "Parse Merchant Settings",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [920, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Get additional context from database\nSELECT \n  c.tier,\n  c.lifetime_value,\n  c.total_orders,\n  c.total_recoveries,\n  c.email_opt_in,\n  c.sms_opt_in,\n  EXTRACT(DAY FROM NOW() - c.last_order_at) as days_since_last_order,\n  (\n    SELECT COUNT(*) \n    FROM touchpoints t \n    WHERE t.customer_id = c.id \n    AND t.status IN ('opened', 'clicked')\n    AND t.sent_at > NOW() - INTERVAL '90 days'\n  ) as recent_engagements,\n  (\n    SELECT COUNT(*) \n    FROM recovery_cases rc \n    WHERE rc.customer_id = c.id \n    AND rc.status = 'recovered'\n  ) as successful_recoveries,\n  (\n    SELECT AVG(rc.recovered_order_value)\n    FROM recovery_cases rc\n    WHERE rc.customer_id = c.id\n    AND rc.status = 'recovered'\n  ) as avg_recovery_value\nFROM customers c\nWHERE c.id = '{{ $json.customer_id }}'::UUID\n   OR c.email = '{{ $json.customer?.email }}'",
+        "options": {}
+      },
+      "id": "get-customer-context",
+      "name": "Get Customer Context",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1140, 300],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Merge input with database context and prepare AI prompt\nconst input = $('Parse Merchant Settings').item.json;\nconst dbContext = $input.first().json;\nconst settings = input.merchant_settings;\n\n// Merge customer data\nconst customer = {\n  ...input.customer,\n  tier: dbContext.tier || input.customer.tier,\n  lifetime_value: parseFloat(dbContext.lifetime_value) || input.customer.lifetime_value,\n  total_orders: dbContext.total_orders || input.customer.total_orders,\n  total_recoveries: dbContext.total_recoveries || input.customer.total_recoveries,\n  days_since_last_order: dbContext.days_since_last_order || input.customer.days_since_last_order,\n  recent_engagements: dbContext.recent_engagements || 0,\n  successful_recoveries: dbContext.successful_recoveries || 0,\n  avg_recovery_value: parseFloat(dbContext.avg_recovery_value) || 0,\n  email_opt_in: dbContext.email_opt_in,\n  sms_opt_in: dbContext.sms_opt_in\n};\n\n// Format cart items for AI\nconst cartSummary = input.cart_items.map(item => \n  `${item.title || item.name} (${item.quantity}x @ ${item.price} ${input.cart_currency})`\n).join(', ');\n\n// Build available channels based on settings\nconst availableChannels = [];\nif (settings.email_enabled) availableChannels.push('email');\nif (settings.sms_enabled) availableChannels.push('sms');\nif (settings.whatsapp_enabled) availableChannels.push('whatsapp');\nif (availableChannels.length === 0) availableChannels.push('email'); // fallback\n\n// Recovery mode descriptions\nconst modeDescriptions = {\n  aggressive: 'Maximize recovery rate - higher discounts, more touchpoints, faster sequence timing. Accept lower margins for higher conversions.',\n  balanced: 'Balance recovery rate with margin protection. Use moderate discounts and standard sequence timing.',\n  margin: 'Protect margins - conservative discounts, fewer touchpoints. Accept lower recovery rate for better unit economics.'\n};\n\n// Build AI prompt with merchant settings context\nconst prompt = `You are a recovery scoring AI for an e-commerce platform. Analyze this customer and cart data to predict recovery probability.\n\n## Merchant Recovery Strategy\n- **Recovery Mode:** ${settings.recovery_mode.toUpperCase()}\n- **Strategy:** ${modeDescriptions[settings.recovery_mode]}\n- **Maximum Allowed Discount:** ${settings.max_discount_percent}%\n- **Communication Tone:** ${settings.ai_tone}\n- **Available Channels:** ${availableChannels.join(', ')}\n- **Preferred Channel:** ${settings.preferred_channel === 'auto' ? 'AI decides based on customer profile' : settings.preferred_channel}\n\n## Customer Profile\n- Tier: ${customer.tier}\n- Lifetime Value: ${customer.lifetime_value} EUR\n- Total Orders: ${customer.total_orders}\n- Days Since Last Order: ${customer.days_since_last_order || 'Unknown'}\n- Previous Recovery Attempts: ${input.previous_recovery_attempts}\n- Successful Recoveries: ${customer.successful_recoveries}\n- Recent Email Engagements (90 days): ${customer.recent_engagements}\n- Email Opt-in: ${customer.email_opt_in ? 'Yes' : 'No'}\n- SMS Opt-in: ${customer.sms_opt_in ? 'Yes' : 'No'}\n\n## Current Event\n- Type: ${input.event_type}\n- Cart Value: ${input.cart_value} ${input.cart_currency}\n- Items: ${cartSummary || 'Not specified'}\n- Hours Since Event: ${input.hours_since_event}\n- Touchpoints Already Sent: ${input.touchpoints_sent}\n${input.failure_code ? `- Payment Failure Code: ${input.failure_code}` : ''}\n${input.is_subscription ? '- Is Subscription: Yes' : ''}\n\n## Task\nProvide a JSON response following the merchant's ${settings.recovery_mode.toUpperCase()} recovery strategy:\n\n1. recovery_score: 0-100 probability of recovery\n2. confidence: \"high\", \"medium\", or \"low\"\n3. recommended_strategy: Must align with ${settings.recovery_mode} mode - use \"aggressive\" only if mode is aggressive, \"gentle\" or \"minimal\" for margin mode, \"standard\" for balanced\n4. recommended_channels: array from available channels [${availableChannels.map(c => `\"${c}\"`).join(', ')}] in priority order\n5. recommended_discount: 0-${settings.max_discount_percent} (percentage - MUST NOT exceed merchant's maximum of ${settings.max_discount_percent}%)\n6. key_factors: array of 3-5 most important factors affecting score\n7. objections_likely: array of likely objections [\"price\", \"shipping\", \"timing\", \"product_fit\", \"trust\"]\n8. personalization_hints: array of 2-3 personalization suggestions matching \"${settings.ai_tone}\" tone\n9. urgency_level: \"high\", \"medium\", or \"low\" - align with ${settings.recovery_mode} mode\n10. reasoning: brief explanation (max 100 words) explaining how your recommendations align with the ${settings.recovery_mode} strategy\n\nRespond ONLY with valid JSON, no other text.`;\n\nreturn {\n  ...input,\n  customer: customer,\n  merchant_settings: settings,\n  available_channels: availableChannels,\n  ai_prompt: prompt\n};"
       },
       "id": "prepare-ai-prompt",
       "name": "Prepare AI Prompt",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [920, 300]
+      "position": [1360, 300]
     },
     {
       "parameters": {
@@ -63,7 +91,7 @@
           "values": [
             {
               "role": "system",
-              "content": "You are an expert e-commerce recovery analyst. You analyze customer behavior and cart data to predict recovery probability. Always respond with valid JSON only."
+              "content": "You are an expert e-commerce recovery analyst. You analyze customer behavior and cart data to predict recovery probability. You MUST respect the merchant's recovery strategy and discount limits. Always respond with valid JSON only."
             },
             {
               "role": "user",
@@ -81,7 +109,7 @@
       "name": "Call OpenAI GPT-4",
       "type": "@n8n/n8n-nodes-langchain.openAi",
       "typeVersion": 1.5,
-      "position": [1140, 300],
+      "position": [1580, 300],
       "credentials": {
         "openAiApi": {
           "id": "OPENAI_CREDENTIALS_ID",
@@ -91,13 +119,13 @@
     },
     {
       "parameters": {
-        "jsCode": "// Parse and validate AI response\nconst inputData = $('Prepare AI Prompt').item.json;\nlet aiResponse;\n\ntry {\n  const content = $input.first().json.message?.content || $input.first().json.content;\n  aiResponse = JSON.parse(content);\n} catch (e) {\n  // Fallback to rule-based scoring if AI fails\n  aiResponse = {\n    recovery_score: 50,\n    confidence: 'low',\n    recommended_strategy: 'standard',\n    recommended_channels: ['email'],\n    recommended_discount: 5,\n    key_factors: ['AI parsing failed, using defaults'],\n    objections_likely: ['unknown'],\n    personalization_hints: [],\n    urgency_level: 'medium',\n    reasoning: 'Fallback scoring due to AI response parsing error'\n  };\n}\n\n// Validate and normalize response\nconst validated = {\n  recovery_score: Math.min(100, Math.max(0, parseInt(aiResponse.recovery_score) || 50)),\n  confidence: ['high', 'medium', 'low'].includes(aiResponse.confidence) ? aiResponse.confidence : 'medium',\n  recommended_strategy: ['aggressive', 'standard', 'gentle', 'minimal'].includes(aiResponse.recommended_strategy) \n    ? aiResponse.recommended_strategy : 'standard',\n  recommended_channels: Array.isArray(aiResponse.recommended_channels) \n    ? aiResponse.recommended_channels.filter(c => ['email', 'sms', 'whatsapp', 'chatbot'].includes(c))\n    : ['email'],\n  recommended_discount: Math.min(25, Math.max(0, parseInt(aiResponse.recommended_discount) || 5)),\n  key_factors: Array.isArray(aiResponse.key_factors) ? aiResponse.key_factors.slice(0, 5) : [],\n  objections_likely: Array.isArray(aiResponse.objections_likely) ? aiResponse.objections_likely : [],\n  personalization_hints: Array.isArray(aiResponse.personalization_hints) ? aiResponse.personalization_hints.slice(0, 3) : [],\n  urgency_level: ['high', 'medium', 'low'].includes(aiResponse.urgency_level) ? aiResponse.urgency_level : 'medium',\n  reasoning: aiResponse.reasoning || 'No reasoning provided'\n};\n\n// Calculate sequence type based on score and strategy\nlet sequence_type = 'standard';\nif (validated.recovery_score >= 80 || validated.recommended_strategy === 'aggressive') {\n  sequence_type = inputData.cart_value >= 500 ? 'vip' : 'aggressive';\n} else if (validated.recovery_score < 30 || validated.recommended_strategy === 'minimal') {\n  sequence_type = 'minimal';\n} else if (validated.recommended_strategy === 'gentle') {\n  sequence_type = 'gentle';\n}\n\nreturn {\n  case_id: inputData.case_id,\n  customer_id: inputData.customer_id,\n  \n  // AI Scores\n  ai_score: validated.recovery_score,\n  confidence: validated.confidence,\n  \n  // Recommendations\n  recommended_strategy: validated.recommended_strategy,\n  recommended_sequence: sequence_type,\n  recommended_channels: validated.recommended_channels,\n  recommended_discount: validated.recommended_discount,\n  \n  // Insights\n  key_factors: validated.key_factors,\n  objections_likely: validated.objections_likely,\n  personalization_hints: validated.personalization_hints,\n  urgency_level: validated.urgency_level,\n  reasoning: validated.reasoning,\n  \n  // Input context (for reference)\n  cart_value: inputData.cart_value,\n  event_type: inputData.event_type,\n  customer_tier: inputData.customer.tier,\n  \n  // Metadata\n  scored_at: new Date().toISOString(),\n  model_used: 'gpt-4o'\n};"
+        "jsCode": "// Parse and validate AI response with merchant settings enforcement\nconst inputData = $('Prepare AI Prompt').item.json;\nconst settings = inputData.merchant_settings;\nlet aiResponse;\n\ntry {\n  const content = $input.first().json.message?.content || $input.first().json.content;\n  aiResponse = JSON.parse(content);\n} catch (e) {\n  // Fallback to rule-based scoring if AI fails\n  aiResponse = {\n    recovery_score: 50,\n    confidence: 'low',\n    recommended_strategy: settings.recovery_mode === 'aggressive' ? 'standard' : (settings.recovery_mode === 'margin' ? 'gentle' : 'standard'),\n    recommended_channels: inputData.available_channels,\n    recommended_discount: Math.min(5, settings.max_discount_percent),\n    key_factors: ['AI parsing failed, using defaults'],\n    objections_likely: ['unknown'],\n    personalization_hints: [],\n    urgency_level: settings.recovery_mode === 'aggressive' ? 'high' : 'medium',\n    reasoning: 'Fallback scoring due to AI response parsing error'\n  };\n}\n\n// Validate and normalize response with settings enforcement\nconst validated = {\n  recovery_score: Math.min(100, Math.max(0, parseInt(aiResponse.recovery_score) || 50)),\n  confidence: ['high', 'medium', 'low'].includes(aiResponse.confidence) ? aiResponse.confidence : 'medium',\n  \n  // Validate strategy aligns with recovery mode\n  recommended_strategy: (function() {\n    const strategy = aiResponse.recommended_strategy;\n    const validStrategies = ['aggressive', 'standard', 'gentle', 'minimal'];\n    if (!validStrategies.includes(strategy)) return 'standard';\n    \n    // Enforce mode constraints\n    if (settings.recovery_mode === 'margin' && strategy === 'aggressive') return 'standard';\n    if (settings.recovery_mode === 'aggressive' && strategy === 'minimal') return 'gentle';\n    return strategy;\n  })(),\n  \n  // Only include available channels\n  recommended_channels: Array.isArray(aiResponse.recommended_channels) \n    ? aiResponse.recommended_channels.filter(c => inputData.available_channels.includes(c))\n    : inputData.available_channels,\n    \n  // CRITICAL: Enforce max discount limit\n  recommended_discount: Math.min(\n    settings.max_discount_percent, \n    Math.max(0, parseInt(aiResponse.recommended_discount) || 5)\n  ),\n  \n  key_factors: Array.isArray(aiResponse.key_factors) ? aiResponse.key_factors.slice(0, 5) : [],\n  objections_likely: Array.isArray(aiResponse.objections_likely) ? aiResponse.objections_likely : [],\n  personalization_hints: Array.isArray(aiResponse.personalization_hints) ? aiResponse.personalization_hints.slice(0, 3) : [],\n  \n  // Urgency aligned with mode\n  urgency_level: (function() {\n    const urgency = aiResponse.urgency_level;\n    if (!['high', 'medium', 'low'].includes(urgency)) {\n      return settings.recovery_mode === 'aggressive' ? 'high' : 'medium';\n    }\n    // Enforce mode alignment\n    if (settings.recovery_mode === 'margin' && urgency === 'high') return 'medium';\n    return urgency;\n  })(),\n  \n  reasoning: aiResponse.reasoning || 'No reasoning provided'\n};\n\n// Calculate sequence type based on score, strategy, and mode\nlet sequence_type = 'standard';\nif (settings.recovery_mode === 'aggressive') {\n  if (validated.recovery_score >= 70 || inputData.cart_value >= 500) {\n    sequence_type = 'vip';\n  } else {\n    sequence_type = 'aggressive';\n  }\n} else if (settings.recovery_mode === 'margin') {\n  if (validated.recovery_score < 40) {\n    sequence_type = 'minimal';\n  } else {\n    sequence_type = 'gentle';\n  }\n} else {\n  // Balanced mode\n  if (validated.recovery_score >= 80 && inputData.cart_value >= 500) {\n    sequence_type = 'vip';\n  } else if (validated.recovery_score < 30) {\n    sequence_type = 'minimal';\n  } else if (validated.recommended_strategy === 'gentle') {\n    sequence_type = 'gentle';\n  }\n}\n\nreturn {\n  case_id: inputData.case_id,\n  customer_id: inputData.customer_id,\n  merchant_id: inputData.merchant_id,\n  \n  // AI Scores\n  ai_score: validated.recovery_score,\n  confidence: validated.confidence,\n  \n  // Recommendations (aligned with merchant settings)\n  recommended_strategy: validated.recommended_strategy,\n  recommended_sequence: sequence_type,\n  recommended_channels: validated.recommended_channels,\n  recommended_discount: validated.recommended_discount,\n  \n  // Insights\n  key_factors: validated.key_factors,\n  objections_likely: validated.objections_likely,\n  personalization_hints: validated.personalization_hints,\n  urgency_level: validated.urgency_level,\n  reasoning: validated.reasoning,\n  \n  // Merchant settings applied\n  recovery_mode: settings.recovery_mode,\n  max_discount_enforced: settings.max_discount_percent,\n  ai_tone: settings.ai_tone,\n  \n  // Input context (for reference)\n  cart_value: inputData.cart_value,\n  event_type: inputData.event_type,\n  customer_tier: inputData.customer.tier,\n  \n  // Metadata\n  scored_at: new Date().toISOString(),\n  model_used: 'gpt-4o'\n};"
       },
       "id": "process-ai-response",
       "name": "Process AI Response",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [1360, 300]
+      "position": [1800, 300]
     },
     {
       "parameters": {
@@ -110,9 +138,9 @@
           "value": {
             "id": "={{ $json.case_id }}",
             "recovery_score": "={{ $json.ai_score }}",
-            "score_factors": "={{ JSON.stringify({ key_factors: $json.key_factors, confidence: $json.confidence, model: $json.model_used, scored_at: $json.scored_at }) }}",
+            "score_factors": "={{ JSON.stringify({ key_factors: $json.key_factors, confidence: $json.confidence, model: $json.model_used, scored_at: $json.scored_at, recovery_mode: $json.recovery_mode }) }}",
             "sequence_type": "={{ $json.recommended_sequence }}",
-            "metadata": "={{ JSON.stringify({ ...JSON.parse($('Prepare AI Prompt').item.json.metadata || '{}'), ai_recommendations: { strategy: $json.recommended_strategy, channels: $json.recommended_channels, discount: $json.recommended_discount, objections: $json.objections_likely, personalization: $json.personalization_hints, urgency: $json.urgency_level, reasoning: $json.reasoning } }) }}"
+            "metadata": "={{ JSON.stringify({ ...JSON.parse($('Prepare AI Prompt').item.json.metadata || '{}'), ai_recommendations: { strategy: $json.recommended_strategy, channels: $json.recommended_channels, discount: $json.recommended_discount, max_discount_enforced: $json.max_discount_enforced, objections: $json.objections_likely, personalization: $json.personalization_hints, urgency: $json.urgency_level, tone: $json.ai_tone, reasoning: $json.reasoning } }) }}"
           }
         },
         "options": {}
@@ -121,7 +149,7 @@
       "name": "Update Case Score",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.5,
-      "position": [1580, 300],
+      "position": [2020, 300],
       "credentials": {
         "postgres": {
           "id": "SUPABASE_CREDENTIALS_ID",
@@ -139,7 +167,7 @@
       "name": "Respond Success",
       "type": "n8n-nodes-base.respondToWebhook",
       "typeVersion": 1.1,
-      "position": [1800, 300]
+      "position": [2240, 300]
     }
   ],
   "connections": {
@@ -155,6 +183,28 @@
       ]
     },
     "Validate Input": {
+      "main": [
+        [
+          {
+            "node": "Get Merchant Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Merchant Settings": {
+      "main": [
+        [
+          {
+            "node": "Parse Merchant Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Merchant Settings": {
       "main": [
         [
           {
@@ -234,9 +284,12 @@
     },
     {
       "name": "AI"
+    },
+    {
+      "name": "Merchant Control"
     }
   ],
   "triggerCount": 0,
   "pinData": {},
-  "notes": "## AI Scoring Engine\n\n### Purpose:\nUses GPT-4 to analyze customer and cart data to predict recovery probability and recommend optimal recovery strategy.\n\n### AI Model:\n- Model: GPT-4o (gpt-4o)\n- Temperature: 0.3 (more deterministic)\n- Response Format: JSON\n\n### Output:\n```json\n{\n  \"ai_score\": 75,\n  \"confidence\": \"high\",\n  \"recommended_strategy\": \"standard\",\n  \"recommended_sequence\": \"standard\",\n  \"recommended_channels\": [\"email\", \"sms\"],\n  \"recommended_discount\": 10,\n  \"key_factors\": [\"High LTV customer\", \"Recent engagement\", \"Premium product\"],\n  \"objections_likely\": [\"price\", \"timing\"],\n  \"personalization_hints\": [\"Mention loyalty\", \"Reference past purchases\"],\n  \"urgency_level\": \"medium\",\n  \"reasoning\": \"Customer has strong purchase history...\"\n}\n```\n\n### Strategy Mapping:\n- Score 80+ or aggressive → VIP sequence\n- Score 30-79 standard → Standard sequence\n- Score < 30 or minimal → Minimal sequence\n\n### Fallback:\nIf AI fails, falls back to rule-based scoring with:\n- Score: 50\n- Strategy: standard\n- Channels: [email]\n\n### Usage:\nCalled by Orchestrator after case creation to enhance scoring."
+  "notes": "## AI Scoring Engine (with Merchant Settings)\n\n### Purpose:\nUses GPT-4 to analyze customer and cart data to predict recovery probability and recommend optimal recovery strategy, respecting merchant's configured settings.\n\n### Merchant Settings Integration:\n- **Recovery Mode:** Influences AI strategy recommendations (aggressive/balanced/margin)\n- **Max Discount:** Hard limit enforced on all AI recommendations\n- **Available Channels:** AI only recommends enabled channels\n- **AI Tone:** Personalization hints match configured tone\n\n### AI Model:\n- Model: GPT-4o (gpt-4o)\n- Temperature: 0.3 (more deterministic)\n- Response Format: JSON\n\n### Output:\n```json\n{\n  \"ai_score\": 75,\n  \"confidence\": \"high\",\n  \"recommended_strategy\": \"standard\",\n  \"recommended_sequence\": \"standard\",\n  \"recommended_channels\": [\"email\", \"sms\"],\n  \"recommended_discount\": 10,\n  \"key_factors\": [\"High LTV customer\", \"Recent engagement\", \"Premium product\"],\n  \"objections_likely\": [\"price\", \"timing\"],\n  \"personalization_hints\": [\"Mention loyalty\", \"Reference past purchases\"],\n  \"urgency_level\": \"medium\",\n  \"recovery_mode\": \"balanced\",\n  \"max_discount_enforced\": 20,\n  \"reasoning\": \"Customer has strong purchase history...\"\n}\n```\n\n### Strategy Mapping by Mode:\n\n**Aggressive Mode:**\n- Score 70+ or cart >= €500 → VIP sequence\n- Otherwise → Aggressive sequence\n\n**Balanced Mode:**\n- Score 80+ and cart >= €500 → VIP sequence\n- Score < 30 → Minimal sequence\n- Otherwise → Standard sequence\n\n**Margin Mode:**\n- Score < 40 → Minimal sequence\n- Otherwise → Gentle sequence\n\n### Discount Enforcement:\nAI cannot recommend discounts exceeding merchant's max_discount_percent setting.\n\n### Fallback:\nIf AI fails, falls back to rule-based scoring aligned with recovery mode.\n\n### Usage:\nCalled by Orchestrator after case creation to enhance scoring."
 }

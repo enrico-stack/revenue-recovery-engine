@@ -1,0 +1,286 @@
+{
+  "name": "RRE-98-Suppression-Manager",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "suppression-manager",
+        "authentication": "headerAuth",
+        "options": {
+          "responseMode": "responseNode"
+        }
+      },
+      "id": "webhook-trigger",
+      "name": "Suppression Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [260, 300],
+      "webhookId": "suppression-manager"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Validate suppression payload\nconst input = $input.first().json;\n\n// Determine action\nconst action = input.action || 'add'; // add, remove, check\nif (!['add', 'remove', 'check'].includes(action)) {\n  throw new Error('Invalid action. Must be: add, remove, or check');\n}\n\n// Contact identification\nif (!input.email && !input.phone && !input.customer_id) {\n  throw new Error('Must provide email, phone, or customer_id');\n}\n\n// Channel validation\nconst validChannels = ['email', 'sms', 'whatsapp', 'all'];\nconst channel = input.channel || 'all';\nif (!validChannels.includes(channel)) {\n  throw new Error(`Invalid channel. Must be one of: ${validChannels.join(', ')}`);\n}\n\n// Suppression type validation\nconst validTypes = [\n  'hard_bounce', 'soft_bounce', 'spam_complaint', 'unsubscribe',\n  'stop_reply', 'invalid_number', 'blocked', 'manual', 'gdpr_request', 'legal_hold'\n];\nconst suppression_type = input.suppression_type || 'manual';\nif (!validTypes.includes(suppression_type)) {\n  throw new Error(`Invalid suppression_type. Must be one of: ${validTypes.join(', ')}`);\n}\n\n// Source validation\nconst validSources = [\n  'resend_webhook', 'twilio_webhook', 'meta_webhook',\n  'manual_entry', 'api', 'import', 'gdpr_request'\n];\nconst source = input.source || 'api';\nif (!validSources.includes(source)) {\n  throw new Error(`Invalid source. Must be one of: ${validSources.join(', ')}`);\n}\n\n// Permanent vs temporary\nconst is_permanent = input.is_permanent !== false; // Default true\nconst expires_at = input.expires_at || null;\n\nreturn {\n  action: action,\n  email: input.email || null,\n  phone: input.phone || null,\n  customer_id: input.customer_id || null,\n  channel: channel,\n  suppression_type: suppression_type,\n  source: source,\n  source_reference: input.source_reference || null,\n  reason: input.reason || null,\n  error_code: input.error_code || null,\n  is_permanent: is_permanent,\n  expires_at: expires_at\n};"
+      },
+      "id": "validate-input",
+      "name": "Validate Input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "action-add",
+              "leftValue": "={{ $json.action }}",
+              "rightValue": "add",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "route-action",
+      "name": "Route by Action",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3,
+      "position": [700, 300],
+      "outputs": ["Add", "Remove", "Check"]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT public.add_to_suppression(\n  {{ $json.email ? \"'\" + $json.email + \"'\" : 'NULL' }},\n  {{ $json.phone ? \"'\" + $json.phone + \"'\" : 'NULL' }},\n  {{ $json.customer_id ? \"'\" + $json.customer_id + \"'::UUID\" : 'NULL' }},\n  '{{ $json.channel }}',\n  '{{ $json.suppression_type }}',\n  '{{ $json.source }}',\n  {{ $json.source_reference ? \"'\" + $json.source_reference + \"'\" : 'NULL' }},\n  {{ $json.reason ? \"'\" + $json.reason.replace(/'/g, \"''\") + \"'\" : 'NULL' }},\n  {{ $json.error_code ? \"'\" + $json.error_code + \"'\" : 'NULL' }},\n  {{ $json.is_permanent }},\n  {{ $json.expires_at ? \"'\" + $json.expires_at + \"'::TIMESTAMPTZ\" : 'NULL' }}\n) as suppression_id",
+        "options": {}
+      },
+      "id": "add-suppression",
+      "name": "Add to Suppression",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [920, 200],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "DELETE FROM public.suppression_list\nWHERE \n  ({{ $('Validate Input').item.json.email ? \"email = '\" + $('Validate Input').item.json.email + \"'\" : 'FALSE' }})\n  OR ({{ $('Validate Input').item.json.phone ? \"phone = '\" + $('Validate Input').item.json.phone + \"'\" : 'FALSE' }})\n  OR ({{ $('Validate Input').item.json.customer_id ? \"customer_id = '\" + $('Validate Input').item.json.customer_id + \"'::UUID\" : 'FALSE' }})\n  AND channel = '{{ $('Validate Input').item.json.channel }}'\nRETURNING id",
+        "options": {}
+      },
+      "id": "remove-suppression",
+      "name": "Remove from Suppression",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [920, 300],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT \n  id,\n  email,\n  phone,\n  channel,\n  suppression_type,\n  is_permanent,\n  expires_at,\n  reason,\n  created_at\nFROM public.suppression_list\nWHERE \n  ({{ $('Validate Input').item.json.email ? \"email = '\" + $('Validate Input').item.json.email + \"'\" : 'FALSE' }})\n  OR ({{ $('Validate Input').item.json.phone ? \"phone = '\" + $('Validate Input').item.json.phone + \"'\" : 'FALSE' }})\n  OR ({{ $('Validate Input').item.json.customer_id ? \"customer_id = '\" + $('Validate Input').item.json.customer_id + \"'::UUID\" : 'FALSE' }})\n  AND (channel = '{{ $('Validate Input').item.json.channel }}' OR channel = 'all')\n  AND (is_permanent = TRUE OR expires_at > NOW() OR expires_at IS NULL)",
+        "options": {}
+      },
+      "id": "check-suppression",
+      "name": "Check Suppression",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [920, 400],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"success\": true,\n  \"action\": \"add\",\n  \"suppression_id\": \"{{ $json.suppression_id }}\",\n  \"channel\": \"{{ $('Validate Input').item.json.channel }}\",\n  \"type\": \"{{ $('Validate Input').item.json.suppression_type }}\",\n  \"is_permanent\": {{ $('Validate Input').item.json.is_permanent }}\n}",
+        "options": {}
+      },
+      "id": "respond-add",
+      "name": "Respond Add",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1140, 200]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"success\": true,\n  \"action\": \"remove\",\n  \"removed_count\": {{ $json.length || 0 }},\n  \"channel\": \"{{ $('Validate Input').item.json.channel }}\"\n}",
+        "options": {}
+      },
+      "id": "respond-remove",
+      "name": "Respond Remove",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1140, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const results = $input.all().map(item => item.json);\nconst input = $('Validate Input').item.json;\n\nreturn {\n  success: true,\n  action: 'check',\n  is_suppressed: results.length > 0,\n  channel: input.channel,\n  suppressions: results,\n  message: results.length > 0 \n    ? `Contact is suppressed (${results.length} record${results.length > 1 ? 's' : ''} found)`\n    : 'Contact is not suppressed'\n};"
+      },
+      "id": "format-check-response",
+      "name": "Format Check Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1140, 400]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "respond-check",
+      "name": "Respond Check",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1360, 400]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"success\": false,\n  \"error\": \"{{ $json.message || 'Unknown error' }}\"\n}",
+        "options": {
+          "responseCode": 400
+        }
+      },
+      "id": "respond-error",
+      "name": "Respond Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [700, 500]
+    }
+  ],
+  "connections": {
+    "Suppression Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate Input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Input": {
+      "main": [
+        [
+          {
+            "node": "Route by Action",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route by Action": {
+      "main": [
+        [
+          {
+            "node": "Add to Suppression",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Remove from Suppression",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Check Suppression",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Add to Suppression": {
+      "main": [
+        [
+          {
+            "node": "Respond Add",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Remove from Suppression": {
+      "main": [
+        [
+          {
+            "node": "Respond Remove",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Suppression": {
+      "main": [
+        [
+          {
+            "node": "Format Check Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Check Response": {
+      "main": [
+        [
+          {
+            "node": "Respond Check",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "Revenue Recovery Engine"
+    },
+    {
+      "name": "Phase 6"
+    },
+    {
+      "name": "Compliance"
+    }
+  ],
+  "triggerCount": 0,
+  "pinData": {},
+  "notes": "## Suppression Manager Workflow\n\n### Purpose\nManages the suppression list - add, remove, and check suppression status.\n\n### Setup Instructions\n1. Replace SUPABASE_CREDENTIALS_ID with your Supabase PostgreSQL credential ID\n2. Configure webhook authentication (headerAuth)\n\n### Actions\n\n**Add to Suppression List**\n```json\n{\n  \"action\": \"add\",\n  \"email\": \"customer@example.com\",\n  \"channel\": \"email\",\n  \"suppression_type\": \"hard_bounce\",\n  \"source\": \"resend_webhook\",\n  \"source_reference\": \"msg_123abc\",\n  \"reason\": \"550 User unknown\",\n  \"error_code\": \"550\",\n  \"is_permanent\": true\n}\n```\n\n**Remove from Suppression List**\n```json\n{\n  \"action\": \"remove\",\n  \"email\": \"customer@example.com\",\n  \"channel\": \"email\"\n}\n```\n\n**Check Suppression Status**\n```json\n{\n  \"action\": \"check\",\n  \"email\": \"customer@example.com\",\n  \"channel\": \"email\"\n}\n```\n\n### Suppression Types\n- hard_bounce: Permanent delivery failure\n- soft_bounce: Temporary delivery failure\n- spam_complaint: User marked as spam\n- unsubscribe: User clicked unsubscribe\n- stop_reply: User replied STOP (SMS/WhatsApp)\n- invalid_number: Phone number invalid\n- blocked: Blocked by provider\n- manual: Manually added\n- gdpr_request: GDPR deletion request\n- legal_hold: Legal/compliance hold\n\n### Sources\n- resend_webhook: From Resend webhooks\n- twilio_webhook: From Twilio webhooks\n- meta_webhook: From Meta/WhatsApp webhooks\n- manual_entry: Manually entered\n- api: Direct API call\n- import: Bulk import\n- gdpr_request: GDPR request processing"
+}

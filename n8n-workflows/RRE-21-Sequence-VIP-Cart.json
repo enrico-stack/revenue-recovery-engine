@@ -18,13 +18,54 @@
     },
     {
       "parameters": {
-        "jsCode": "// Validate and enrich VIP case data\nconst input = $input.first().json;\n\nif (!input.case_id) throw new Error('Missing case_id');\n\n// Determine VIP reason\nlet vipReason = 'high_value_cart';\nif (input.customer?.tier === 'vip' || input.customer?.tier === 'platinum') {\n  vipReason = 'vip_customer';\n} else if (input.cart_value >= 1000) {\n  vipReason = 'premium_cart';\n}\n\nreturn {\n  case_id: input.case_id,\n  customer_id: input.customer_id,\n  \n  // Customer details\n  customer_email: input.customer?.email,\n  customer_phone: input.customer?.phone,\n  customer_name: input.customer?.full_name || input.customer?.first_name || 'Valued Customer',\n  customer_tier: input.customer?.tier || 'standard',\n  lifetime_value: input.customer?.lifetime_value || 0,\n  total_orders: input.customer?.total_orders || 0,\n  \n  // Cart details\n  cart_value: input.cart_value || 0,\n  cart_currency: input.cart_currency || 'EUR',\n  cart_items: input.cart_items || [],\n  abandoned_url: input.abandoned_url,\n  \n  // VIP context\n  vip_reason: vipReason,\n  recovery_score: input.recovery_score || 75,\n  \n  // Communication preferences\n  email_opt_in: input.customer?.email_opt_in !== false,\n  sms_opt_in: input.customer?.sms_opt_in === true,\n  whatsapp_opt_in: input.customer?.whatsapp_opt_in === true,\n  \n  // Discount settings (VIP gets higher limits)\n  initial_discount: 10,\n  max_discount: 20,\n  \n  // Sequence tracking\n  sequence_type: 'vip_cart',\n  current_step: 0\n};"
+        "operation": "executeQuery",
+        "query": "SELECT public.get_merchant_settings('{{ $json.body?.merchant_id || $json.merchant_id }}'::UUID) as settings",
+        "options": {}
+      },
+      "id": "get-merchant-settings",
+      "name": "Get Merchant Settings",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [480, 300],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.N8N_WEBHOOK_BASE_URL }}/webhook/discount-rules/evaluate",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"merchant_id\": \"{{ $('VIP Sequence Webhook').item.json.body?.merchant_id || $('VIP Sequence Webhook').item.json.merchant_id }}\",\n  \"cart_value\": {{ $('VIP Sequence Webhook').item.json.cart_value || 0 }},\n  \"customer_segment\": \"vip\",\n  \"hours_since_abandon\": 0,\n  \"touch_number\": 1,\n  \"recovery_score\": {{ $('VIP Sequence Webhook').item.json.recovery_score || 75 }},\n  \"product_categories\": {{ JSON.stringify($('VIP Sequence Webhook').item.json.cart_items?.map(i => i.category) || []) }}\n}",
+        "options": {}
+      },
+      "id": "evaluate-discount-rules",
+      "name": "Evaluate Discount Rules",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [700, 300],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "N8N_INTERNAL_AUTH_ID",
+          "name": "n8n Internal Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Validate and enrich VIP case data with merchant settings\nconst input = $('VIP Sequence Webhook').item.json;\nconst settingsResult = $('Get Merchant Settings').item.json;\nconst discountResult = $input.first().json;\n\nif (!input.case_id) throw new Error('Missing case_id');\n\n// Parse merchant settings\nlet settings = {};\ntry {\n  settings = typeof settingsResult.settings === 'string' \n    ? JSON.parse(settingsResult.settings) \n    : settingsResult.settings || {};\n} catch (e) {\n  settings = { recovery_mode: 'balanced', max_discount_percent: 20 };\n}\n\n// Get discount from rule engine\nconst ruleDiscount = discountResult.discount || {};\nlet discountPercent = ruleDiscount.discount_percent || 10;\n\n// Enforce max discount\nif (discountPercent > (settings.max_discount_percent || 20)) {\n  discountPercent = settings.max_discount_percent || 20;\n}\n\n// Determine VIP reason\nlet vipReason = 'high_value_cart';\nif (input.customer?.tier === 'vip' || input.customer?.tier === 'platinum') {\n  vipReason = 'vip_customer';\n} else if (input.cart_value >= 1000) {\n  vipReason = 'premium_cart';\n}\n\n// Build available channels based on settings\nconst availableChannels = [];\nif (settings.email_enabled !== false) availableChannels.push('email');\nif (settings.sms_enabled === true) availableChannels.push('sms');\nif (settings.whatsapp_enabled === true) availableChannels.push('whatsapp');\n\nreturn {\n  case_id: input.case_id,\n  customer_id: input.customer_id,\n  merchant_id: input.merchant_id,\n  \n  // Customer details\n  customer_email: input.customer?.email,\n  customer_phone: input.customer?.phone,\n  customer_name: input.customer?.full_name || input.customer?.first_name || 'Valued Customer',\n  customer_tier: input.customer?.tier || 'standard',\n  lifetime_value: input.customer?.lifetime_value || 0,\n  total_orders: input.customer?.total_orders || 0,\n  \n  // Cart details\n  cart_value: input.cart_value || 0,\n  cart_currency: input.cart_currency || 'EUR',\n  cart_items: input.cart_items || [],\n  abandoned_url: input.abandoned_url,\n  \n  // VIP context\n  vip_reason: vipReason,\n  recovery_score: input.recovery_score || 75,\n  recovery_mode: settings.recovery_mode || 'balanced',\n  \n  // Communication preferences (filtered by settings)\n  email_opt_in: input.customer?.email_opt_in !== false && settings.email_enabled !== false,\n  sms_opt_in: input.customer?.sms_opt_in === true && settings.sms_enabled === true,\n  whatsapp_opt_in: input.customer?.whatsapp_opt_in === true && settings.whatsapp_enabled === true,\n  available_channels: availableChannels,\n  \n  // Discount from rule engine (enforcing max)\n  initial_discount: discountPercent,\n  max_discount: settings.max_discount_percent || 20,\n  discount_rule_id: ruleDiscount.rule_id,\n  discount_rule_name: ruleDiscount.rule_name,\n  free_shipping: ruleDiscount.free_shipping || false,\n  \n  // AI tone from settings\n  ai_tone: settings.ai_tone || 'friendly',\n  \n  // Sequence tracking\n  sequence_type: 'vip_cart',\n  current_step: 0\n};"
       },
       "id": "validate-vip-case",
       "name": "Validate VIP Case",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [480, 300]
+      "position": [920, 300]
     },
     {
       "parameters": {
@@ -32,14 +73,14 @@
         "url": "={{ $env.SLACK_WEBHOOK_URL }}",
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={\n  \"blocks\": [\n    {\n      \"type\": \"header\",\n      \"text\": {\n        \"type\": \"plain_text\",\n        \"text\": \"🌟 VIP Cart Abandoned\",\n        \"emoji\": true\n      }\n    },\n    {\n      \"type\": \"section\",\n      \"fields\": [\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*Customer:*\\n{{ $json.customer_name }}\"\n        },\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*Cart Value:*\\n{{ $json.cart_currency }} {{ $json.cart_value }}\"\n        }\n      ]\n    },\n    {\n      \"type\": \"section\",\n      \"fields\": [\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*Customer Tier:*\\n{{ $json.customer_tier }}\"\n        },\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*Lifetime Value:*\\n{{ $json.cart_currency }} {{ $json.lifetime_value }}\"\n        }\n      ]\n    },\n    {\n      \"type\": \"section\",\n      \"fields\": [\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*VIP Reason:*\\n{{ $json.vip_reason.replace('_', ' ') }}\"\n        },\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*Recovery Score:*\\n{{ $json.recovery_score }}/100\"\n        }\n      ]\n    },\n    {\n      \"type\": \"section\",\n      \"text\": {\n        \"type\": \"mrkdwn\",\n        \"text\": \"*Email:* {{ $json.customer_email }}\\n*Phone:* {{ $json.customer_phone || 'Not provided' }}\"\n      }\n    },\n    {\n      \"type\": \"actions\",\n      \"elements\": [\n        {\n          \"type\": \"button\",\n          \"text\": {\n            \"type\": \"plain_text\",\n            \"text\": \"View Cart\",\n            \"emoji\": true\n          },\n          \"url\": \"{{ $json.abandoned_url }}\",\n          \"action_id\": \"view_cart\"\n        }\n      ]\n    },\n    {\n      \"type\": \"context\",\n      \"elements\": [\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"Case ID: {{ $json.case_id }} | Automated sequence starting now\"\n        }\n      ]\n    }\n  ]\n}",
+        "jsonBody": "={\n  \"blocks\": [\n    {\n      \"type\": \"header\",\n      \"text\": {\n        \"type\": \"plain_text\",\n        \"text\": \"VIP Cart Abandoned\",\n        \"emoji\": true\n      }\n    },\n    {\n      \"type\": \"section\",\n      \"fields\": [\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*Customer:*\\n{{ $json.customer_name }}\"\n        },\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*Cart Value:*\\n{{ $json.cart_currency }} {{ $json.cart_value }}\"\n        }\n      ]\n    },\n    {\n      \"type\": \"section\",\n      \"fields\": [\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*Customer Tier:*\\n{{ $json.customer_tier }}\"\n        },\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*Lifetime Value:*\\n{{ $json.cart_currency }} {{ $json.lifetime_value }}\"\n        }\n      ]\n    },\n    {\n      \"type\": \"section\",\n      \"fields\": [\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*VIP Reason:*\\n{{ $json.vip_reason.replace(/_/g, ' ') }}\"\n        },\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*Recovery Score:*\\n{{ $json.recovery_score }}/100\"\n        }\n      ]\n    },\n    {\n      \"type\": \"section\",\n      \"fields\": [\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*Discount Applied:*\\n{{ $json.initial_discount }}%{{ $json.free_shipping ? ' + Free Shipping' : '' }}\"\n        },\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*Rule Used:*\\n{{ $json.discount_rule_name || 'Default' }}\"\n        }\n      ]\n    },\n    {\n      \"type\": \"section\",\n      \"text\": {\n        \"type\": \"mrkdwn\",\n        \"text\": \"*Email:* {{ $json.customer_email }}\\n*Phone:* {{ $json.customer_phone || 'Not provided' }}\\n*Available Channels:* {{ $json.available_channels.join(', ') }}\"\n      }\n    },\n    {\n      \"type\": \"actions\",\n      \"elements\": [\n        {\n          \"type\": \"button\",\n          \"text\": {\n            \"type\": \"plain_text\",\n            \"text\": \"View Cart\",\n            \"emoji\": true\n          },\n          \"url\": \"{{ $json.abandoned_url }}\",\n          \"action_id\": \"view_cart\"\n        }\n      ]\n    },\n    {\n      \"type\": \"context\",\n      \"elements\": [\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"Case ID: {{ $json.case_id }} | Mode: {{ $json.recovery_mode }} | Automated sequence starting now\"\n        }\n      ]\n    }\n  ]\n}",
         "options": {}
       },
       "id": "send-slack-alert",
       "name": "Send Immediate Slack Alert",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [700, 200]
+      "position": [1140, 200]
     },
     {
       "parameters": {
@@ -77,7 +118,7 @@
       "name": "Can Send Email?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2,
-      "position": [700, 400]
+      "position": [1140, 400]
     },
     {
       "parameters": {
@@ -87,14 +128,14 @@
         "genericAuthType": "httpHeaderAuth",
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={\n  \"case_id\": \"{{ $('Validate VIP Case').item.json.case_id }}\",\n  \"discount_percent\": 10,\n  \"valid_days\": 5,\n  \"sync_shopify\": true,\n  \"sync_woocommerce\": true,\n  \"source\": \"vip_sequence\",\n  \"is_vip\": true\n}",
+        "jsonBody": "={\n  \"case_id\": \"{{ $('Validate VIP Case').item.json.case_id }}\",\n  \"discount_percent\": {{ $('Validate VIP Case').item.json.initial_discount }},\n  \"valid_days\": 5,\n  \"sync_shopify\": true,\n  \"sync_woocommerce\": true,\n  \"source\": \"vip_sequence\",\n  \"is_vip\": true,\n  \"free_shipping\": {{ $('Validate VIP Case').item.json.free_shipping }},\n  \"rule_id\": \"{{ $('Validate VIP Case').item.json.discount_rule_id || '' }}\"\n}",
         "options": {}
       },
       "id": "create-vip-discount",
-      "name": "Create VIP Discount (10%)",
+      "name": "Create VIP Discount",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [920, 300],
+      "position": [1360, 300],
       "credentials": {
         "httpHeaderAuth": {
           "id": "N8N_INTERNAL_AUTH_ID",
@@ -110,14 +151,14 @@
         "genericAuthType": "httpHeaderAuth",
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={\n  \"case_id\": \"{{ $('Validate VIP Case').item.json.case_id }}\",\n  \"customer_id\": \"{{ $('Validate VIP Case').item.json.customer_id }}\",\n  \"customer_email\": \"{{ $('Validate VIP Case').item.json.customer_email }}\",\n  \"customer_name\": \"{{ $('Validate VIP Case').item.json.customer_name }}\",\n  \"template_type\": \"vip_reminder_1\",\n  \"cart_value\": {{ $('Validate VIP Case').item.json.cart_value }},\n  \"cart_currency\": \"{{ $('Validate VIP Case').item.json.cart_currency }}\",\n  \"cart_items\": {{ JSON.stringify($('Validate VIP Case').item.json.cart_items) }},\n  \"abandoned_url\": \"{{ $('Validate VIP Case').item.json.abandoned_url }}\",\n  \"discount_code\": \"{{ $('Create VIP Discount (10%)').item.json.discount_code }}\",\n  \"discount_percent\": 10,\n  \"sequence_step\": 0,\n  \"custom_data\": {\n    \"is_vip\": true,\n    \"vip_reason\": \"{{ $('Validate VIP Case').item.json.vip_reason }}\",\n    \"lifetime_value\": {{ $('Validate VIP Case').item.json.lifetime_value }}\n  }\n}",
+        "jsonBody": "={\n  \"case_id\": \"{{ $('Validate VIP Case').item.json.case_id }}\",\n  \"customer_id\": \"{{ $('Validate VIP Case').item.json.customer_id }}\",\n  \"customer_email\": \"{{ $('Validate VIP Case').item.json.customer_email }}\",\n  \"customer_name\": \"{{ $('Validate VIP Case').item.json.customer_name }}\",\n  \"template_type\": \"vip_reminder_1\",\n  \"cart_value\": {{ $('Validate VIP Case').item.json.cart_value }},\n  \"cart_currency\": \"{{ $('Validate VIP Case').item.json.cart_currency }}\",\n  \"cart_items\": {{ JSON.stringify($('Validate VIP Case').item.json.cart_items) }},\n  \"abandoned_url\": \"{{ $('Validate VIP Case').item.json.abandoned_url }}\",\n  \"discount_code\": \"{{ $('Create VIP Discount').item.json.discount_code }}\",\n  \"discount_percent\": {{ $('Validate VIP Case').item.json.initial_discount }},\n  \"free_shipping\": {{ $('Validate VIP Case').item.json.free_shipping }},\n  \"sequence_step\": 0,\n  \"ai_tone\": \"{{ $('Validate VIP Case').item.json.ai_tone }}\",\n  \"recovery_mode\": \"{{ $('Validate VIP Case').item.json.recovery_mode }}\",\n  \"custom_data\": {\n    \"is_vip\": true,\n    \"vip_reason\": \"{{ $('Validate VIP Case').item.json.vip_reason }}\",\n    \"lifetime_value\": {{ $('Validate VIP Case').item.json.lifetime_value }},\n    \"discount_rule\": \"{{ $('Validate VIP Case').item.json.discount_rule_name || 'default' }}\"\n  }\n}",
         "options": {}
       },
       "id": "send-vip-email-1",
       "name": "Send VIP Email (Step 0)",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [1140, 300],
+      "position": [1580, 300],
       "credentials": {
         "httpHeaderAuth": {
           "id": "N8N_INTERNAL_AUTH_ID",
@@ -161,7 +202,7 @@
       "name": "Can Send SMS?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2,
-      "position": [1360, 300]
+      "position": [1800, 300]
     },
     {
       "parameters": {
@@ -171,14 +212,37 @@
         "genericAuthType": "httpHeaderAuth",
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={\n  \"case_id\": \"{{ $('Validate VIP Case').item.json.case_id }}\",\n  \"customer_id\": \"{{ $('Validate VIP Case').item.json.customer_id }}\",\n  \"customer_phone\": \"{{ $('Validate VIP Case').item.json.customer_phone }}\",\n  \"customer_name\": \"{{ $('Validate VIP Case').item.json.customer_name }}\",\n  \"template_type\": \"vip_sms\",\n  \"cart_value\": {{ $('Validate VIP Case').item.json.cart_value }},\n  \"abandoned_url\": \"{{ $('Validate VIP Case').item.json.abandoned_url }}\",\n  \"discount_code\": \"{{ $('Create VIP Discount (10%)').item.json.discount_code }}\",\n  \"discount_percent\": 10\n}",
+        "jsonBody": "={\n  \"case_id\": \"{{ $('Validate VIP Case').item.json.case_id }}\",\n  \"customer_id\": \"{{ $('Validate VIP Case').item.json.customer_id }}\",\n  \"customer_phone\": \"{{ $('Validate VIP Case').item.json.customer_phone }}\",\n  \"customer_name\": \"{{ $('Validate VIP Case').item.json.customer_name }}\",\n  \"template_type\": \"vip_sms\",\n  \"cart_value\": {{ $('Validate VIP Case').item.json.cart_value }},\n  \"abandoned_url\": \"{{ $('Validate VIP Case').item.json.abandoned_url }}\",\n  \"discount_code\": \"{{ $('Create VIP Discount').item.json.discount_code }}\",\n  \"discount_percent\": {{ $('Validate VIP Case').item.json.initial_discount }},\n  \"ai_tone\": \"{{ $('Validate VIP Case').item.json.ai_tone }}\"\n}",
         "options": {}
       },
       "id": "send-vip-sms",
       "name": "Send VIP SMS (Step 0)",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [1580, 200],
+      "position": [2020, 200],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "N8N_INTERNAL_AUTH_ID",
+          "name": "n8n Internal Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.N8N_WEBHOOK_BASE_URL }}/webhook/recovery-feed/log",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"merchant_id\": \"{{ $('Validate VIP Case').item.json.merchant_id }}\",\n  \"event_type\": \"message_sent\",\n  \"case_id\": \"{{ $('Validate VIP Case').item.json.case_id }}\",\n  \"customer_id\": \"{{ $('Validate VIP Case').item.json.customer_id }}\",\n  \"title\": \"VIP sequence initiated\",\n  \"description\": \"VIP cart €{{ $('Validate VIP Case').item.json.cart_value }} - {{ $('Validate VIP Case').item.json.initial_discount }}% discount sent to {{ $('Validate VIP Case').item.json.customer_email }}\",\n  \"importance\": \"high\",\n  \"metadata\": {\n    \"vip_reason\": \"{{ $('Validate VIP Case').item.json.vip_reason }}\",\n    \"discount\": {{ $('Validate VIP Case').item.json.initial_discount }},\n    \"channels_used\": {{ JSON.stringify($('Validate VIP Case').item.json.available_channels) }},\n    \"discount_rule\": \"{{ $('Validate VIP Case').item.json.discount_rule_name || 'default' }}\"\n  }\n}",
+        "options": {}
+      },
+      "id": "log-vip-event",
+      "name": "Log VIP Feed Event",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2240, 300],
       "credentials": {
         "httpHeaderAuth": {
           "id": "N8N_INTERNAL_AUTH_ID",
@@ -197,11 +261,11 @@
           "value": {
             "id": "={{ $('Validate VIP Case').item.json.case_id }}",
             "current_step": 1,
-            "current_discount_percent": 10,
-            "discount_code_used": "={{ $('Create VIP Discount (10%)').item.json.discount_code }}",
+            "current_discount_percent": "={{ $('Validate VIP Case').item.json.initial_discount }}",
+            "discount_code_used": "={{ $('Create VIP Discount').item.json.discount_code }}",
             "last_contacted_at": "={{ new Date().toISOString() }}",
             "next_action_at": "={{ new Date(Date.now() + 4 * 60 * 60 * 1000).toISOString() }}",
-            "metadata": "={{ JSON.stringify({ vip_sequence: true, vip_reason: $('Validate VIP Case').item.json.vip_reason, step_0_completed: new Date().toISOString(), slack_alerted: true }) }}"
+            "metadata": "={{ JSON.stringify({ vip_sequence: true, vip_reason: $('Validate VIP Case').item.json.vip_reason, step_0_completed: new Date().toISOString(), slack_alerted: true, discount_rule_used: $('Validate VIP Case').item.json.discount_rule_name, recovery_mode: $('Validate VIP Case').item.json.recovery_mode }) }}"
           }
         },
         "options": {}
@@ -210,7 +274,7 @@
       "name": "Schedule Step 1 (4h)",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.5,
-      "position": [1800, 300],
+      "position": [2460, 300],
       "credentials": {
         "postgres": {
           "id": "SUPABASE_CREDENTIALS_ID",
@@ -220,13 +284,13 @@
     },
     {
       "parameters": {
-        "jsCode": "// Log VIP sequence initiation\nconst caseData = $('Validate VIP Case').item.json;\nconst discountData = $('Create VIP Discount (10%)').item?.json || {};\n\nreturn {\n  status: 'vip_sequence_initiated',\n  case_id: caseData.case_id,\n  customer_name: caseData.customer_name,\n  customer_email: caseData.customer_email,\n  cart_value: caseData.cart_value,\n  cart_currency: caseData.cart_currency,\n  vip_reason: caseData.vip_reason,\n  discount_code: discountData.discount_code,\n  channels_used: {\n    slack_alert: true,\n    email: caseData.email_opt_in,\n    sms: caseData.sms_opt_in\n  },\n  next_step: 'Step 1 in 4 hours',\n  timestamp: new Date().toISOString()\n};"
+        "jsCode": "// Log VIP sequence initiation\nconst caseData = $('Validate VIP Case').item.json;\nconst discountData = $('Create VIP Discount').item?.json || {};\n\nreturn {\n  status: 'vip_sequence_initiated',\n  case_id: caseData.case_id,\n  customer_name: caseData.customer_name,\n  customer_email: caseData.customer_email,\n  cart_value: caseData.cart_value,\n  cart_currency: caseData.cart_currency,\n  vip_reason: caseData.vip_reason,\n  recovery_mode: caseData.recovery_mode,\n  discount_code: discountData.discount_code,\n  discount_percent: caseData.initial_discount,\n  free_shipping: caseData.free_shipping,\n  discount_rule: caseData.discount_rule_name,\n  channels_used: {\n    slack_alert: true,\n    email: caseData.email_opt_in,\n    sms: caseData.sms_opt_in\n  },\n  next_step: 'Step 1 in 4 hours',\n  timestamp: new Date().toISOString()\n};"
       },
       "id": "log-result",
       "name": "Log Result",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [2020, 300]
+      "position": [2680, 300]
     },
     {
       "parameters": {
@@ -238,21 +302,43 @@
       "name": "Respond to Webhook",
       "type": "n8n-nodes-base.respondToWebhook",
       "typeVersion": 1.1,
-      "position": [2240, 300]
+      "position": [2900, 300]
     },
     {
       "parameters": {
-        "jsCode": "// No email available - log and continue\nconst caseData = $('Validate VIP Case').item.json;\n\nreturn {\n  warning: 'no_email_channel',\n  case_id: caseData.case_id,\n  customer_name: caseData.customer_name,\n  message: 'VIP case has no email opt-in, relying on SMS/WhatsApp only'\n};"
+        "jsCode": "// No email available - log and continue\nconst caseData = $('Validate VIP Case').item.json;\n\nreturn {\n  warning: 'no_email_channel',\n  case_id: caseData.case_id,\n  customer_name: caseData.customer_name,\n  available_channels: caseData.available_channels,\n  message: 'VIP case has no email opt-in or email channel disabled, relying on SMS/WhatsApp only'\n};"
       },
       "id": "log-no-email",
       "name": "Log No Email",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [920, 500]
+      "position": [1360, 500]
     }
   ],
   "connections": {
     "VIP Sequence Webhook": {
+      "main": [
+        [
+          {
+            "node": "Get Merchant Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Merchant Settings": {
+      "main": [
+        [
+          {
+            "node": "Evaluate Discount Rules",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Evaluate Discount Rules": {
       "main": [
         [
           {
@@ -288,7 +374,7 @@
       "main": [
         [
           {
-            "node": "Create VIP Discount (10%)",
+            "node": "Create VIP Discount",
             "type": "main",
             "index": 0
           }
@@ -302,7 +388,7 @@
         ]
       ]
     },
-    "Create VIP Discount (10%)": {
+    "Create VIP Discount": {
       "main": [
         [
           {
@@ -335,7 +421,7 @@
         ],
         [
           {
-            "node": "Schedule Step 1 (4h)",
+            "node": "Log VIP Feed Event",
             "type": "main",
             "index": 0
           }
@@ -343,6 +429,17 @@
       ]
     },
     "Send VIP SMS (Step 0)": {
+      "main": [
+        [
+          {
+            "node": "Log VIP Feed Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log VIP Feed Event": {
       "main": [
         [
           {
@@ -379,7 +476,7 @@
       "main": [
         [
           {
-            "node": "Schedule Step 1 (4h)",
+            "node": "Log VIP Feed Event",
             "type": "main",
             "index": 0
           }
@@ -403,9 +500,12 @@
     },
     {
       "name": "VIP"
+    },
+    {
+      "name": "Merchant Control"
     }
   ],
   "triggerCount": 0,
   "pinData": {},
-  "notes": "## VIP Cart Recovery Sequence\n\n### Trigger Criteria:\n- Cart value >= €500\n- Customer tier = VIP or Platinum\n- Routed by Case Router with sequence_type = 'vip_cart'\n\n### VIP Sequence Steps:\n\n**Step 0 (Immediate - 30min after abandonment):**\n- Slack alert to team\n- Email: Personal VIP message + 10% off\n- SMS: Quick reminder with discount code (if opted in)\n\n**Step 1 (4 hours) - Handled by Standard Processor:**\n- Email: \"We noticed you left\" + restate 10% offer\n- Slack update if no engagement\n\n**Step 2 (24 hours) - Handled by Standard Processor:**\n- WhatsApp: Personal outreach + chatbot ready\n- Discount escalation to 15%\n\n**Step 3 (48 hours) - Handled by Standard Processor:**\n- Final email: 20% discount + free shipping\n- Slack alert for manual follow-up\n\n### VIP Discount Ladder:\n- Step 0: 10%\n- Step 2: 15%\n- Step 3: 20% + Free Shipping\n\n### Key Differences from Standard:\n1. Immediate Slack notification\n2. Higher starting discount (10% vs 5%)\n3. Faster sequence (4h vs 24h between steps)\n4. WhatsApp channel included\n5. Team can intervene at any point\n\n### Email Templates:\n- `vip_reminder_1` - Personal, acknowledges their VIP status\n- `vip_reminder_2` - \"We value you\" messaging\n- `vip_final` - Premium offer with urgency\n\n### Integration:\nThe standard sequence processor (RRE-20) handles steps 1-3.\nThis workflow handles the immediate Step 0 actions."
+  "notes": "## VIP Cart Recovery Sequence (with Merchant Settings)\n\n### Trigger Criteria:\n- Cart value >= €500\n- Customer tier = VIP or Platinum\n- Routed by Case Router with sequence_type = 'vip_cart'\n\n### Merchant Settings Integration:\n- **Recovery Mode:** Influences messaging urgency\n- **Channel Toggles:** Filters available communication channels\n- **Max Discount:** Enforced on all VIP discounts\n- **AI Tone:** Applied to email/SMS templates\n\n### Discount Rule Engine:\nCalls RRE-72 to get dynamic discount based on:\n- cart_value\n- customer_segment (always 'vip')\n- recovery_score\n- product_categories\n\n### VIP Sequence Steps:\n\n**Step 0 (Immediate - 30min after abandonment):**\n- Slack alert to team (shows discount rule used)\n- Email: Personal VIP message + dynamic discount\n- SMS: Quick reminder with discount code (if opted in)\n\n**Step 1 (4 hours) - Handled by Standard Processor:**\n- Email: \"We noticed you left\" + restate offer\n- Slack update if no engagement\n\n**Step 2 (24 hours) - Handled by Standard Processor:**\n- WhatsApp: Personal outreach + chatbot ready\n- Discount escalation (via rule engine)\n\n**Step 3 (48 hours) - Handled by Standard Processor:**\n- Final email: Max discount + free shipping\n- Slack alert for manual follow-up\n\n### Recovery Feed:\nAll VIP actions logged with high importance for dashboard visibility.\n\n### Key Differences from Standard:\n1. Immediate Slack notification (with rule info)\n2. Dynamic discount from rule engine (not hardcoded)\n3. Faster sequence (4h vs 24h between steps)\n4. WhatsApp channel included (if enabled)\n5. Team can intervene at any point\n6. All actions respect merchant settings\n\n### Email Templates:\n- `vip_reminder_1` - Personal, acknowledges their VIP status\n- `vip_reminder_2` - \"We value you\" messaging\n- `vip_final` - Premium offer with urgency\n\n### Integration:\nThe standard sequence processor (RRE-20) handles steps 1-3.\nThis workflow handles the immediate Step 0 actions."
 }

@@ -1,0 +1,533 @@
+{
+  "name": "RRE-92 Recommendation Engine",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "recommendations/generate",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "webhook-generate-recs",
+      "name": "Generate Recommendations Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [260, 300],
+      "webhookId": "recommendation-engine"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Validate input\nconst input = $input.first().json;\n\nif (!input.case_id) {\n  throw new Error('case_id is required');\n}\n\nif (!input.merchant_id) {\n  throw new Error('merchant_id is required');\n}\n\nreturn { json: input };"
+      },
+      "id": "code-validate",
+      "name": "Validate Input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Get case details with cart items\nSELECT \n  rc.id as case_id,\n  rc.merchant_id,\n  rc.customer_id,\n  rc.cart_total,\n  rc.cart_items,\n  rc.ai_score,\n  c.email,\n  c.first_name,\n  c.total_orders,\n  c.total_spent\nFROM recovery_cases rc\nJOIN customers c ON c.id = rc.customer_id\nWHERE rc.id = $1::uuid\n  AND rc.merchant_id = $2::uuid;",
+        "options": {
+          "queryParameters": "={{ [$json.case_id, $json.merchant_id] }}"
+        }
+      },
+      "id": "postgres-get-case",
+      "name": "Get Case Details",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [700, 300],
+      "credentials": {
+        "postgres": {
+          "id": "supabase-db",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.case_id }}",
+              "operation": "isNotEmpty"
+            }
+          ]
+        }
+      },
+      "id": "if-case-found",
+      "name": "Case Found?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [920, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extract product IDs from cart items\nconst caseData = $input.first().json;\nlet cartItems = caseData.cart_items;\n\n// Parse if string\nif (typeof cartItems === 'string') {\n  cartItems = JSON.parse(cartItems);\n}\n\n// Get product IDs\nconst productIds = cartItems.map(item => item.product_id).filter(Boolean);\nconst externalIds = cartItems.map(item => item.external_id || item.product_id).filter(Boolean);\n\nreturn {\n  json: {\n    ...caseData,\n    cart_product_ids: productIds,\n    cart_external_ids: externalIds,\n    cart_item_count: cartItems.length\n  }\n};"
+      },
+      "id": "code-extract-products",
+      "name": "Extract Cart Products",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1140, 200]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Get internal product IDs from external IDs\nSELECT id, external_id, title, price, product_type\nFROM product_catalog\nWHERE merchant_id = $1::uuid\n  AND external_id = ANY($2::varchar[])\n  AND status = 'active';",
+        "options": {
+          "queryParameters": "={{ [$json.merchant_id, $json.cart_external_ids] }}"
+        }
+      },
+      "id": "postgres-get-cart-products",
+      "name": "Get Cart Product Details",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1360, 200],
+      "credentials": {
+        "postgres": {
+          "id": "supabase-db",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Prepare for upsell candidate query\nconst caseData = $('Extract Cart Products').first().json;\nconst cartProducts = $input.all().map(i => i.json);\n\nconst productIds = cartProducts.map(p => p.id);\n\nreturn {\n  json: {\n    merchant_id: caseData.merchant_id,\n    product_ids: productIds,\n    cart_total: caseData.cart_total,\n    cart_products: cartProducts\n  }\n};"
+      },
+      "id": "code-prepare-query",
+      "name": "Prepare Upsell Query",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1580, 200]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM get_upsell_candidates(\n  $1::uuid,\n  $2::uuid[],\n  $3::decimal,\n  5\n);",
+        "options": {
+          "queryParameters": "={{ [$json.merchant_id, $json.product_ids, $json.cart_total] }}"
+        }
+      },
+      "id": "postgres-get-candidates",
+      "name": "Get Upsell Candidates",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1800, 200],
+      "credentials": {
+        "postgres": {
+          "id": "supabase-db",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "number": [
+            {
+              "value1": "={{ $json.length || 0 }}",
+              "operation": "largerEqual",
+              "value2": 1
+            }
+          ]
+        }
+      },
+      "id": "if-has-candidates",
+      "name": "Has Candidates?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [2020, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Prepare recommendations with AI enhancement\nconst caseData = $('Extract Cart Products').first().json;\nconst candidates = $('Get Upsell Candidates').all().map(i => i.json);\nconst cartProducts = $('Prepare Upsell Query').first().json.cart_products;\n\n// Build recommendations\nconst recommendations = candidates.slice(0, 3).map(c => ({\n  product_id: c.product_id,\n  external_id: c.external_id,\n  title: c.title,\n  price: parseFloat(c.price),\n  image_url: c.image_url,\n  recommendation_type: c.recommendation_type,\n  reasoning: c.reasoning,\n  confidence: parseFloat(c.confidence_score),\n  discount_eligible: true,\n  suggested_discount: c.recommendation_type === 'upsell' ? 15 : 10\n}));\n\nreturn {\n  json: {\n    case_id: caseData.case_id,\n    merchant_id: caseData.merchant_id,\n    customer_id: caseData.customer_id,\n    cart_total: caseData.cart_total,\n    cart_products: cartProducts,\n    recommendations: recommendations\n  }\n};"
+      },
+      "id": "code-build-recommendations",
+      "name": "Build Recommendations",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2240, 100]
+    },
+    {
+      "parameters": {
+        "model": "gpt-4o-mini",
+        "options": {
+          "temperature": 0.7,
+          "maxTokens": 500
+        },
+        "messages": {
+          "values": [
+            {
+              "role": "system",
+              "content": "You are a merchandising AI that creates compelling product recommendations for cart recovery emails. Be concise and persuasive."
+            },
+            {
+              "role": "user",
+              "content": "=Customer has these items in cart:\n{{ JSON.stringify($json.cart_products.map(p => p.title)) }}\nCart total: €{{ $json.cart_total }}\n\nRecommended additions:\n{{ JSON.stringify($json.recommendations.map(r => ({ title: r.title, price: r.price, type: r.recommendation_type }))) }}\n\nGenerate a short, compelling reason (1 sentence) for each recommendation that would encourage the customer to add it to their order."
+            }
+          ]
+        }
+      },
+      "id": "openai-enhance",
+      "name": "Enhance with AI",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1.4,
+      "position": [2460, 100],
+      "credentials": {
+        "openAiApi": {
+          "id": "openai-api",
+          "name": "OpenAI API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse AI response and enhance recommendations\nconst data = $('Build Recommendations').first().json;\nconst aiResponse = $input.first().json.message?.content || '';\n\n// Try to parse enhanced reasoning from AI\nlet enhancedReasons = [];\ntry {\n  // AI might return JSON or plain text\n  if (aiResponse.includes('[')) {\n    const match = aiResponse.match(/\\[.*\\]/s);\n    if (match) {\n      enhancedReasons = JSON.parse(match[0]);\n    }\n  }\n} catch (e) {\n  // Use original reasoning if parsing fails\n}\n\n// Update recommendations with AI reasoning if available\nconst recommendations = data.recommendations.map((rec, i) => ({\n  ...rec,\n  ai_reasoning: enhancedReasons[i] || rec.reasoning\n}));\n\nreturn {\n  json: {\n    case_id: data.case_id,\n    merchant_id: data.merchant_id,\n    customer_id: data.customer_id,\n    original_cart_items: data.cart_products,\n    original_cart_total: data.cart_total,\n    recommendations: recommendations,\n    ai_model: 'gpt-4o-mini',\n    ai_reasoning: aiResponse\n  }\n};"
+      },
+      "id": "code-finalize",
+      "name": "Finalize Recommendations",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2680, 100]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO upsell_recommendations (\n  merchant_id,\n  case_id,\n  customer_id,\n  original_cart_items,\n  original_cart_total,\n  recommendations,\n  ai_model,\n  ai_reasoning,\n  status,\n  expires_at\n) VALUES (\n  $1::uuid,\n  $2::uuid,\n  $3::uuid,\n  $4::jsonb,\n  $5::decimal,\n  $6::jsonb,\n  $7,\n  $8,\n  'pending',\n  NOW() + INTERVAL '7 days'\n)\nRETURNING id;",
+        "options": {
+          "queryParameters": "={{ [$json.merchant_id, $json.case_id, $json.customer_id, JSON.stringify($json.original_cart_items), $json.original_cart_total, JSON.stringify($json.recommendations), $json.ai_model, $json.ai_reasoning] }}"
+        }
+      },
+      "id": "postgres-save-recommendations",
+      "name": "Save Recommendations",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2900, 100],
+      "credentials": {
+        "postgres": {
+          "id": "supabase-db",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Return final response\nconst data = $('Finalize Recommendations').first().json;\nconst savedId = $input.first().json.id;\n\nreturn {\n  json: {\n    success: true,\n    recommendation_id: savedId,\n    recommendations_count: data.recommendations.length,\n    recommendations: data.recommendations\n  }\n};"
+      },
+      "id": "code-response",
+      "name": "Prepare Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3120, 100]
+    },
+    {
+      "parameters": {
+        "jsCode": "// No candidates found - use AI to generate suggestions\nconst caseData = $('Extract Cart Products').first().json;\n\nreturn {\n  json: {\n    success: true,\n    recommendation_id: null,\n    recommendations_count: 0,\n    recommendations: [],\n    message: 'No suitable recommendations found for this cart'\n  }\n};"
+      },
+      "id": "code-no-candidates",
+      "name": "No Candidates Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2240, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "return {\n  json: {\n    success: false,\n    error: 'Case not found'\n  }\n};"
+      },
+      "id": "code-case-not-found",
+      "name": "Case Not Found",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1140, 400]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 30
+            }
+          ]
+        }
+      },
+      "id": "schedule-batch",
+      "name": "Every 30 Minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [260, 600]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Find active cases without recommendations\nSELECT \n  rc.id as case_id,\n  rc.merchant_id\nFROM recovery_cases rc\nLEFT JOIN upsell_recommendations ur ON ur.case_id = rc.id\nWHERE rc.status = 'active'\n  AND rc.created_at >= NOW() - INTERVAL '24 hours'\n  AND ur.id IS NULL\nLIMIT 20;",
+        "options": {}
+      },
+      "id": "postgres-get-cases-without-recs",
+      "name": "Get Cases Without Recs",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [480, 600],
+      "credentials": {
+        "postgres": {
+          "id": "supabase-db",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "number": [
+            {
+              "value1": "={{ $json.length || 0 }}",
+              "operation": "largerEqual",
+              "value2": 1
+            }
+          ]
+        }
+      },
+      "id": "if-cases-need-recs",
+      "name": "Cases Need Recs?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [700, 600]
+    },
+    {
+      "parameters": {
+        "options": {}
+      },
+      "id": "split-cases",
+      "name": "Split Cases",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [920, 500]
+    }
+  ],
+  "connections": {
+    "Generate Recommendations Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate Input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Input": {
+      "main": [
+        [
+          {
+            "node": "Get Case Details",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Case Details": {
+      "main": [
+        [
+          {
+            "node": "Case Found?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Case Found?": {
+      "main": [
+        [
+          {
+            "node": "Extract Cart Products",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Case Not Found",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Cart Products": {
+      "main": [
+        [
+          {
+            "node": "Get Cart Product Details",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Cart Product Details": {
+      "main": [
+        [
+          {
+            "node": "Prepare Upsell Query",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Upsell Query": {
+      "main": [
+        [
+          {
+            "node": "Get Upsell Candidates",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Upsell Candidates": {
+      "main": [
+        [
+          {
+            "node": "Has Candidates?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Candidates?": {
+      "main": [
+        [
+          {
+            "node": "Build Recommendations",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "No Candidates Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Recommendations": {
+      "main": [
+        [
+          {
+            "node": "Enhance with AI",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Enhance with AI": {
+      "main": [
+        [
+          {
+            "node": "Finalize Recommendations",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Finalize Recommendations": {
+      "main": [
+        [
+          {
+            "node": "Save Recommendations",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save Recommendations": {
+      "main": [
+        [
+          {
+            "node": "Prepare Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Every 30 Minutes": {
+      "main": [
+        [
+          {
+            "node": "Get Cases Without Recs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Cases Without Recs": {
+      "main": [
+        [
+          {
+            "node": "Cases Need Recs?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Cases Need Recs?": {
+      "main": [
+        [
+          {
+            "node": "Split Cases",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split Cases": {
+      "main": [
+        [
+          {
+            "node": "Get Case Details",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "meta": {
+    "instanceId": "rre-instance"
+  },
+  "tags": [
+    {
+      "name": "RRE",
+      "id": "rre-tag"
+    },
+    {
+      "name": "Merchandising",
+      "id": "merchandising-tag"
+    },
+    {
+      "name": "AI",
+      "id": "ai-tag"
+    }
+  ]
+}

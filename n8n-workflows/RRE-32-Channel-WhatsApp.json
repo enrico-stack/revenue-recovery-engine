@@ -29,11 +29,11 @@
     {
       "parameters": {
         "operation": "executeQuery",
-        "query": "-- Check if we can send WhatsApp to this customer\nSELECT \n  CASE \n    WHEN COUNT(*) >= 2 THEN FALSE  -- Max 2 WhatsApp per 24h\n    WHEN EXISTS (\n      SELECT 1 FROM touchpoints \n      WHERE customer_id = '{{ $json.customer_id }}'\n        AND channel = 'whatsapp'\n        AND created_at > NOW() - INTERVAL '6 hours'\n    ) THEN FALSE  -- Min 6h between WhatsApp\n    ELSE TRUE\n  END as can_send,\n  COUNT(*) as messages_today\nFROM touchpoints\nWHERE customer_id = '{{ $json.customer_id }}'\n  AND channel = 'whatsapp'\n  AND created_at > NOW() - INTERVAL '24 hours';",
+        "query": "SELECT public.check_contact_compliance(\n  {{ $json.customer_id ? \"'\" + $json.customer_id + \"'::UUID\" : 'NULL' }},\n  'whatsapp',\n  NULL,\n  {{ $json.customer_phone ? \"'\" + $json.customer_phone + \"'\" : 'NULL' }}\n) as compliance",
         "options": {}
       },
-      "id": "check-rate-limit",
-      "name": "Check Rate Limit",
+      "id": "check-compliance",
+      "name": "Check Compliance",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.5,
       "position": [700, 300],
@@ -43,6 +43,63 @@
           "name": "Supabase PostgreSQL"
         }
       }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "can-contact",
+              "leftValue": "={{ $json.compliance.can_contact }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "is-compliant",
+      "name": "Is Compliant?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [920, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Check if we can send WhatsApp to this customer\nSELECT \n  CASE \n    WHEN COUNT(*) >= 2 THEN FALSE  -- Max 2 WhatsApp per 24h\n    WHEN EXISTS (\n      SELECT 1 FROM touchpoints \n      WHERE customer_id = '{{ $('Prepare Message').item.json.customer_id }}'\n        AND channel = 'whatsapp'\n        AND created_at > NOW() - INTERVAL '6 hours'\n    ) THEN FALSE  -- Min 6h between WhatsApp\n    ELSE TRUE\n  END as can_send,\n  COUNT(*) as messages_today\nFROM touchpoints\nWHERE customer_id = '{{ $('Prepare Message').item.json.customer_id }}'\n  AND channel = 'whatsapp'\n  AND created_at > NOW() - INTERVAL '24 hours';",
+        "options": {}
+      },
+      "id": "check-rate-limit",
+      "name": "Check Rate Limit",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1140, 200],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Compliance blocked - return response\nconst messageData = $('Prepare Message').item.json;\nconst compliance = $('Check Compliance').item.json;\n\nreturn {\n  success: false,\n  skipped: true,\n  reason: 'compliance_blocked',\n  case_id: messageData.case_id,\n  customer_phone: messageData.customer_phone,\n  compliance_details: compliance.compliance,\n  message: 'Contact blocked by compliance check',\n  timestamp: new Date().toISOString()\n};"
+      },
+      "id": "compliance-blocked-response",
+      "name": "Compliance Blocked Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1140, 400]
     },
     {
       "parameters": {
@@ -341,7 +398,36 @@
       "main": [
         [
           {
+            "node": "Check Compliance",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Compliance": {
+      "main": [
+        [
+          {
+            "node": "Is Compliant?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Compliant?": {
+      "main": [
+        [
+          {
             "node": "Check Rate Limit",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Compliance Blocked Response",
             "type": "main",
             "index": 0
           }
@@ -355,6 +441,17 @@
             "node": "Can Send?",
             "type": "main",
             "index": 0
+          }
+        ]
+      ]
+    },
+    "Compliance Blocked Response": {
+      "main": [
+        [
+          {
+            "node": "Merge Responses",
+            "type": "main",
+            "index": 1
           }
         ]
       ]
@@ -525,10 +622,16 @@
       "name": "Phase 5"
     },
     {
+      "name": "Phase 6"
+    },
+    {
       "name": "Channel"
     },
     {
       "name": "WhatsApp"
+    },
+    {
+      "name": "Compliance"
     }
   ],
   "triggerCount": 0,

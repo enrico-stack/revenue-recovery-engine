@@ -1,0 +1,217 @@
+{
+  "name": "RRE-70-Settings-API",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "=GET",
+        "path": "settings",
+        "authentication": "headerAuth",
+        "options": {
+          "responseMode": "responseNode"
+        }
+      },
+      "id": "get-settings-webhook",
+      "name": "GET Settings Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [260, 200],
+      "webhookId": "settings-get"
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "settings",
+        "authentication": "headerAuth",
+        "options": {
+          "responseMode": "responseNode"
+        }
+      },
+      "id": "post-settings-webhook",
+      "name": "POST Settings Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [260, 400],
+      "webhookId": "settings-post"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extract merchant_id from request\nconst input = $input.first().json;\nconst query = input.query || {};\nconst headers = input.headers || {};\n\n// Get merchant_id from query param or header\nconst merchant_id = query.merchant_id || headers['x-merchant-id'];\n\nif (!merchant_id) {\n  throw new Error('merchant_id is required (query param or X-Merchant-Id header)');\n}\n\n// Validate UUID format\nconst uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;\nif (!uuidRegex.test(merchant_id)) {\n  throw new Error('Invalid merchant_id format. Must be a valid UUID.');\n}\n\nreturn { merchant_id };"
+      },
+      "id": "validate-get-request",
+      "name": "Validate GET Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Validate POST request body\nconst input = $input.first().json;\nconst body = input.body || {};\nconst headers = input.headers || {};\n\n// Get merchant_id from body or header\nconst merchant_id = body.merchant_id || headers['x-merchant-id'];\n\nif (!merchant_id) {\n  throw new Error('merchant_id is required');\n}\n\n// Validate UUID format\nconst uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;\nif (!uuidRegex.test(merchant_id)) {\n  throw new Error('Invalid merchant_id format. Must be a valid UUID.');\n}\n\n// Validate recovery_mode if provided\nconst validModes = ['aggressive', 'balanced', 'margin'];\nif (body.recovery_mode && !validModes.includes(body.recovery_mode)) {\n  throw new Error(`Invalid recovery_mode. Must be one of: ${validModes.join(', ')}`);\n}\n\n// Validate max_discount_percent if provided\nif (body.max_discount_percent !== undefined) {\n  const discount = parseFloat(body.max_discount_percent);\n  if (isNaN(discount) || discount < 0 || discount > 100) {\n    throw new Error('max_discount_percent must be between 0 and 100');\n  }\n}\n\n// Validate preferred_channel if provided\nconst validChannels = ['email', 'sms', 'whatsapp', 'auto'];\nif (body.preferred_channel && !validChannels.includes(body.preferred_channel)) {\n  throw new Error(`Invalid preferred_channel. Must be one of: ${validChannels.join(', ')}`);\n}\n\n// Validate ai_tone if provided\nconst validTones = ['formal', 'friendly', 'casual', 'urgent'];\nif (body.ai_tone && !validTones.includes(body.ai_tone)) {\n  throw new Error(`Invalid ai_tone. Must be one of: ${validTones.join(', ')}`);\n}\n\n// Build settings object\nconst settings = {\n  recovery_mode: body.recovery_mode,\n  max_discount_percent: body.max_discount_percent,\n  min_cart_value: body.min_cart_value,\n  email_enabled: body.email_enabled,\n  sms_enabled: body.sms_enabled,\n  whatsapp_enabled: body.whatsapp_enabled,\n  preferred_channel: body.preferred_channel,\n  first_touch_delay_minutes: body.first_touch_delay_minutes,\n  max_touches_per_case: body.max_touches_per_case,\n  touch_spacing_hours: body.touch_spacing_hours,\n  respect_business_hours: body.respect_business_hours,\n  business_hours_start: body.business_hours_start,\n  business_hours_end: body.business_hours_end,\n  business_timezone: body.business_timezone,\n  ai_personalization_enabled: body.ai_personalization_enabled,\n  ai_tone: body.ai_tone\n};\n\n// Remove undefined values\nObject.keys(settings).forEach(key => {\n  if (settings[key] === undefined) delete settings[key];\n});\n\nreturn {\n  merchant_id,\n  settings\n};"
+      },
+      "id": "validate-post-request",
+      "name": "Validate POST Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 400]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT public.get_merchant_settings('{{ $json.merchant_id }}'::UUID) as settings",
+        "options": {}
+      },
+      "id": "get-settings",
+      "name": "Get Settings",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [700, 200],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT public.update_merchant_settings(\n  '{{ $json.merchant_id }}'::UUID,\n  '{{ JSON.stringify($json.settings).replace(/'/g, \"''\") }}'::JSONB\n) as settings",
+        "options": {}
+      },
+      "id": "update-settings",
+      "name": "Update Settings",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [700, 400],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"success\": true,\n  \"settings\": {{ JSON.stringify($json.settings) }}\n}",
+        "options": {}
+      },
+      "id": "respond-get-success",
+      "name": "Respond GET Success",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [920, 200]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"success\": true,\n  \"message\": \"Settings updated successfully\",\n  \"settings\": {{ JSON.stringify($json.settings) }}\n}",
+        "options": {}
+      },
+      "id": "respond-post-success",
+      "name": "Respond POST Success",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [920, 400]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"success\": false,\n  \"error\": \"{{ $json.message || 'Unknown error' }}\"\n}",
+        "options": {
+          "responseCode": 400
+        }
+      },
+      "id": "respond-error",
+      "name": "Respond Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [700, 600]
+    }
+  ],
+  "connections": {
+    "GET Settings Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate GET Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "POST Settings Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate POST Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate GET Request": {
+      "main": [
+        [
+          {
+            "node": "Get Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate POST Request": {
+      "main": [
+        [
+          {
+            "node": "Update Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Settings": {
+      "main": [
+        [
+          {
+            "node": "Respond GET Success",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update Settings": {
+      "main": [
+        [
+          {
+            "node": "Respond POST Success",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "Revenue Recovery Engine"
+    },
+    {
+      "name": "Phase 1"
+    },
+    {
+      "name": "Merchant Control"
+    }
+  ],
+  "triggerCount": 0,
+  "pinData": {},
+  "notes": "## Settings API Workflow\n\n### Purpose\nCRUD API for merchant recovery settings.\n\n### Setup Instructions\n1. Replace SUPABASE_CREDENTIALS_ID with your Supabase PostgreSQL credential ID\n2. Configure webhook authentication (headerAuth)\n\n### Endpoints\n\n**GET /settings**\nRetrieve merchant settings.\n\nQuery params:\n- `merchant_id` (UUID, required)\n\n**POST /settings**\nUpdate merchant settings.\n\nRequest body:\n```json\n{\n  \"merchant_id\": \"uuid\",\n  \"recovery_mode\": \"balanced\",\n  \"max_discount_percent\": 20,\n  \"email_enabled\": true,\n  \"sms_enabled\": true,\n  \"whatsapp_enabled\": false,\n  \"preferred_channel\": \"auto\",\n  \"first_touch_delay_minutes\": 60,\n  \"max_touches_per_case\": 4,\n  \"ai_tone\": \"friendly\"\n}\n```\n\n### Recovery Modes\n- **aggressive**: Maximum recovery attempts, higher discounts\n- **balanced**: Moderate approach (default)\n- **margin**: Conservative, lower discounts to protect margins"
+}

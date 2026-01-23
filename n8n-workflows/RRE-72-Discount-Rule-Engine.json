@@ -1,0 +1,430 @@
+{
+  "name": "RRE-72-Discount-Rule-Engine",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "discount-rules",
+        "authentication": "headerAuth",
+        "options": {
+          "responseMode": "responseNode"
+        }
+      },
+      "id": "webhook-trigger",
+      "name": "Discount Rules Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [260, 300],
+      "webhookId": "discount-rules"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Validate discount rules request\nconst input = $input.first().json;\nconst body = input.body || {};\n\n// Action validation\nconst action = body.action || 'evaluate';\nif (!['evaluate', 'list', 'create', 'update', 'delete', 'toggle'].includes(action)) {\n  throw new Error('Invalid action. Must be: evaluate, list, create, update, delete, or toggle');\n}\n\n// Merchant ID validation\nconst merchant_id = body.merchant_id;\nif (!merchant_id) {\n  throw new Error('merchant_id is required');\n}\n\nconst uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;\nif (!uuidRegex.test(merchant_id)) {\n  throw new Error('Invalid merchant_id format');\n}\n\n// Evaluate action validation\nif (action === 'evaluate') {\n  if (body.cart_value === undefined) {\n    throw new Error('cart_value is required for evaluate action');\n  }\n}\n\n// Create/Update action validation\nif (['create', 'update'].includes(action)) {\n  if (!body.name) {\n    throw new Error('name is required');\n  }\n  \n  const validConditionTypes = [\n    'cart_value', 'customer_segment', 'time_since_abandon',\n    'touch_number', 'recovery_score', 'product_category'\n  ];\n  if (!body.condition_type || !validConditionTypes.includes(body.condition_type)) {\n    throw new Error(`Invalid condition_type. Must be one of: ${validConditionTypes.join(', ')}`);\n  }\n  \n  if (!body.condition_value) {\n    throw new Error('condition_value is required');\n  }\n  \n  const validDiscountTypes = ['percentage', 'fixed_amount', 'free_shipping'];\n  if (!body.discount_type || !validDiscountTypes.includes(body.discount_type)) {\n    throw new Error(`Invalid discount_type. Must be one of: ${validDiscountTypes.join(', ')}`);\n  }\n  \n  if (body.discount_value === undefined || body.discount_value < 0) {\n    throw new Error('discount_value must be a non-negative number');\n  }\n}\n\n// Update/Delete/Toggle require rule_id\nif (['update', 'delete', 'toggle'].includes(action)) {\n  if (!body.rule_id) {\n    throw new Error('rule_id is required for update/delete/toggle actions');\n  }\n}\n\nreturn {\n  action,\n  merchant_id,\n  rule_id: body.rule_id || null,\n  // For evaluate\n  cart_value: body.cart_value || 0,\n  customer_segment: body.customer_segment || 'standard',\n  hours_since_abandon: body.hours_since_abandon || 0,\n  touch_number: body.touch_number || 1,\n  recovery_score: body.recovery_score || 50,\n  product_categories: body.product_categories || [],\n  // For create/update\n  name: body.name || null,\n  description: body.description || null,\n  priority: body.priority || 100,\n  condition_type: body.condition_type || null,\n  condition_value: body.condition_value || null,\n  discount_type: body.discount_type || null,\n  discount_value: body.discount_value || null,\n  code_prefix: body.code_prefix || 'RECOVER',\n  code_validity_hours: body.code_validity_hours || 72,\n  single_use: body.single_use !== false,\n  is_active: body.is_active !== false,\n  start_date: body.start_date || null,\n  end_date: body.end_date || null,\n  max_uses: body.max_uses || null\n};"
+      },
+      "id": "validate-request",
+      "name": "Validate Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "action-evaluate",
+              "leftValue": "={{ $json.action }}",
+              "rightValue": "evaluate",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "route-action",
+      "name": "Route by Action",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3,
+      "position": [700, 300],
+      "outputs": ["Evaluate", "List", "Create", "Update", "Delete", "Toggle"]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT public.evaluate_discount_rules(\n  '{{ $json.merchant_id }}'::UUID,\n  {{ $json.cart_value }},\n  '{{ $json.customer_segment }}',\n  {{ $json.hours_since_abandon }},\n  {{ $json.touch_number }},\n  {{ $json.recovery_score }},\n  ARRAY[{{ $json.product_categories.map(c => \"'\" + c + \"'\").join(',') || '' }}]::TEXT[]\n) as discount",
+        "options": {}
+      },
+      "id": "evaluate-rules",
+      "name": "Evaluate Rules",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [920, 100],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT \n  id,\n  name,\n  description,\n  priority,\n  condition_type,\n  condition_value,\n  discount_type,\n  discount_value,\n  code_prefix,\n  is_active,\n  current_uses,\n  max_uses,\n  start_date,\n  end_date,\n  created_at\nFROM public.discount_rules\nWHERE merchant_id = '{{ $('Validate Request').item.json.merchant_id }}'::UUID\nORDER BY priority ASC, created_at DESC",
+        "options": {}
+      },
+      "id": "list-rules",
+      "name": "List Rules",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [920, 200],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO public.discount_rules (\n  merchant_id,\n  name,\n  description,\n  priority,\n  condition_type,\n  condition_value,\n  discount_type,\n  discount_value,\n  code_prefix,\n  code_validity_hours,\n  single_use,\n  is_active,\n  start_date,\n  end_date,\n  max_uses\n) VALUES (\n  '{{ $('Validate Request').item.json.merchant_id }}'::UUID,\n  '{{ $('Validate Request').item.json.name.replace(/'/g, \"''\") }}',\n  {{ $('Validate Request').item.json.description ? \"'\" + $('Validate Request').item.json.description.replace(/'/g, \"''\") + \"'\" : 'NULL' }},\n  {{ $('Validate Request').item.json.priority }},\n  '{{ $('Validate Request').item.json.condition_type }}',\n  '{{ JSON.stringify($('Validate Request').item.json.condition_value).replace(/'/g, \"''\") }}'::JSONB,\n  '{{ $('Validate Request').item.json.discount_type }}',\n  {{ $('Validate Request').item.json.discount_value }},\n  '{{ $('Validate Request').item.json.code_prefix }}',\n  {{ $('Validate Request').item.json.code_validity_hours }},\n  {{ $('Validate Request').item.json.single_use }},\n  {{ $('Validate Request').item.json.is_active }},\n  {{ $('Validate Request').item.json.start_date ? \"'\" + $('Validate Request').item.json.start_date + \"'::TIMESTAMPTZ\" : 'NULL' }},\n  {{ $('Validate Request').item.json.end_date ? \"'\" + $('Validate Request').item.json.end_date + \"'::TIMESTAMPTZ\" : 'NULL' }},\n  {{ $('Validate Request').item.json.max_uses || 'NULL' }}\n)\nRETURNING id, name, priority",
+        "options": {}
+      },
+      "id": "create-rule",
+      "name": "Create Rule",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [920, 300],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE public.discount_rules SET\n  name = '{{ $('Validate Request').item.json.name.replace(/'/g, \"''\") }}',\n  description = {{ $('Validate Request').item.json.description ? \"'\" + $('Validate Request').item.json.description.replace(/'/g, \"''\") + \"'\" : 'NULL' }},\n  priority = {{ $('Validate Request').item.json.priority }},\n  condition_type = '{{ $('Validate Request').item.json.condition_type }}',\n  condition_value = '{{ JSON.stringify($('Validate Request').item.json.condition_value).replace(/'/g, \"''\") }}'::JSONB,\n  discount_type = '{{ $('Validate Request').item.json.discount_type }}',\n  discount_value = {{ $('Validate Request').item.json.discount_value }},\n  code_prefix = '{{ $('Validate Request').item.json.code_prefix }}',\n  code_validity_hours = {{ $('Validate Request').item.json.code_validity_hours }},\n  single_use = {{ $('Validate Request').item.json.single_use }},\n  is_active = {{ $('Validate Request').item.json.is_active }},\n  start_date = {{ $('Validate Request').item.json.start_date ? \"'\" + $('Validate Request').item.json.start_date + \"'::TIMESTAMPTZ\" : 'NULL' }},\n  end_date = {{ $('Validate Request').item.json.end_date ? \"'\" + $('Validate Request').item.json.end_date + \"'::TIMESTAMPTZ\" : 'NULL' }},\n  max_uses = {{ $('Validate Request').item.json.max_uses || 'NULL' }},\n  updated_at = NOW()\nWHERE id = '{{ $('Validate Request').item.json.rule_id }}'::UUID\n  AND merchant_id = '{{ $('Validate Request').item.json.merchant_id }}'::UUID\nRETURNING id, name",
+        "options": {}
+      },
+      "id": "update-rule",
+      "name": "Update Rule",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [920, 400],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "DELETE FROM public.discount_rules\nWHERE id = '{{ $('Validate Request').item.json.rule_id }}'::UUID\n  AND merchant_id = '{{ $('Validate Request').item.json.merchant_id }}'::UUID\nRETURNING id, name",
+        "options": {}
+      },
+      "id": "delete-rule",
+      "name": "Delete Rule",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [920, 500],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE public.discount_rules SET\n  is_active = NOT is_active,\n  updated_at = NOW()\nWHERE id = '{{ $('Validate Request').item.json.rule_id }}'::UUID\n  AND merchant_id = '{{ $('Validate Request').item.json.merchant_id }}'::UUID\nRETURNING id, name, is_active",
+        "options": {}
+      },
+      "id": "toggle-rule",
+      "name": "Toggle Rule",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [920, 600],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"success\": true,\n  \"discount\": {{ JSON.stringify($json.discount) }}\n}",
+        "options": {}
+      },
+      "id": "respond-evaluate",
+      "name": "Respond Evaluate",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1140, 100]
+    },
+    {
+      "parameters": {
+        "jsCode": "const rules = $input.all().map(item => item.json);\n\nreturn {\n  success: true,\n  count: rules.length,\n  rules: rules\n};"
+      },
+      "id": "format-list-response",
+      "name": "Format List Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1140, 200]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "respond-list",
+      "name": "Respond List",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1360, 200]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"success\": true,\n  \"rule_id\": \"{{ $json.id }}\",\n  \"name\": \"{{ $json.name }}\",\n  \"message\": \"Rule created successfully\"\n}",
+        "options": {}
+      },
+      "id": "respond-create",
+      "name": "Respond Create",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1140, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"success\": {{ $json.id ? true : false }},\n  \"message\": {{ $json.id ? '\"Rule updated successfully\"' : '\"Rule not found\"' }}\n}",
+        "options": {}
+      },
+      "id": "respond-update",
+      "name": "Respond Update",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1140, 400]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"success\": {{ $json.id ? true : false }},\n  \"message\": {{ $json.id ? '\"Rule deleted successfully\"' : '\"Rule not found\"' }}\n}",
+        "options": {}
+      },
+      "id": "respond-delete",
+      "name": "Respond Delete",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1140, 500]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"success\": {{ $json.id ? true : false }},\n  \"is_active\": {{ $json.is_active || false }},\n  \"message\": {{ $json.id ? '\"Rule toggled successfully\"' : '\"Rule not found\"' }}\n}",
+        "options": {}
+      },
+      "id": "respond-toggle",
+      "name": "Respond Toggle",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1140, 600]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"success\": false,\n  \"error\": \"{{ $json.message || 'Unknown error' }}\"\n}",
+        "options": {
+          "responseCode": 400
+        }
+      },
+      "id": "respond-error",
+      "name": "Respond Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [700, 700]
+    }
+  ],
+  "connections": {
+    "Discount Rules Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Request": {
+      "main": [
+        [
+          {
+            "node": "Route by Action",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route by Action": {
+      "main": [
+        [
+          {
+            "node": "Evaluate Rules",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "List Rules",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Create Rule",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Update Rule",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Delete Rule",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Toggle Rule",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Evaluate Rules": {
+      "main": [
+        [
+          {
+            "node": "Respond Evaluate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "List Rules": {
+      "main": [
+        [
+          {
+            "node": "Format List Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format List Response": {
+      "main": [
+        [
+          {
+            "node": "Respond List",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Rule": {
+      "main": [
+        [
+          {
+            "node": "Respond Create",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update Rule": {
+      "main": [
+        [
+          {
+            "node": "Respond Update",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Delete Rule": {
+      "main": [
+        [
+          {
+            "node": "Respond Delete",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Toggle Rule": {
+      "main": [
+        [
+          {
+            "node": "Respond Toggle",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "Revenue Recovery Engine"
+    },
+    {
+      "name": "Phase 1"
+    },
+    {
+      "name": "Merchant Control"
+    }
+  ],
+  "triggerCount": 0,
+  "pinData": {},
+  "notes": "## Discount Rule Engine Workflow\n\n### Purpose\nManages discount rules and evaluates them for recovery cases.\n\n### Setup Instructions\n1. Replace SUPABASE_CREDENTIALS_ID with your Supabase PostgreSQL credential ID\n2. Configure webhook authentication (headerAuth)\n\n### Actions\n\n**Evaluate Rules** - Get applicable discount for a case\n```json\n{\n  \"action\": \"evaluate\",\n  \"merchant_id\": \"uuid\",\n  \"cart_value\": 150.00,\n  \"customer_segment\": \"vip\",\n  \"hours_since_abandon\": 24,\n  \"touch_number\": 2,\n  \"recovery_score\": 75,\n  \"product_categories\": [\"electronics\"]\n}\n```\n\n**List Rules**\n```json\n{\n  \"action\": \"list\",\n  \"merchant_id\": \"uuid\"\n}\n```\n\n**Create Rule**\n```json\n{\n  \"action\": \"create\",\n  \"merchant_id\": \"uuid\",\n  \"name\": \"High Value Cart Discount\",\n  \"description\": \"15% off for carts over 100\",\n  \"priority\": 50,\n  \"condition_type\": \"cart_value\",\n  \"condition_value\": {\"min\": 100, \"max\": 9999},\n  \"discount_type\": \"percentage\",\n  \"discount_value\": 15,\n  \"code_prefix\": \"VIP\",\n  \"single_use\": true\n}\n```\n\n**Update Rule**\n```json\n{\n  \"action\": \"update\",\n  \"merchant_id\": \"uuid\",\n  \"rule_id\": \"uuid\",\n  \"name\": \"Updated Name\",\n  \"discount_value\": 20\n}\n```\n\n**Delete Rule**\n```json\n{\n  \"action\": \"delete\",\n  \"merchant_id\": \"uuid\",\n  \"rule_id\": \"uuid\"\n}\n```\n\n**Toggle Rule** (Enable/Disable)\n```json\n{\n  \"action\": \"toggle\",\n  \"merchant_id\": \"uuid\",\n  \"rule_id\": \"uuid\"\n}\n```\n\n### Condition Types\n- cart_value: {\"min\": 50, \"max\": 200}\n- customer_segment: {\"segments\": [\"vip\", \"returning\"]}\n- time_since_abandon: {\"min_hours\": 0, \"max_hours\": 48}\n- touch_number: {\"touch\": 2}\n- recovery_score: {\"min\": 60, \"max\": 100}\n- product_category: {\"categories\": [\"electronics\"]}"
+}

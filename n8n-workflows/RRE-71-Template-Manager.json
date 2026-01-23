@@ -1,0 +1,383 @@
+{
+  "name": "RRE-71-Template-Manager",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "templates",
+        "authentication": "headerAuth",
+        "options": {
+          "responseMode": "responseNode"
+        }
+      },
+      "id": "webhook-trigger",
+      "name": "Template Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [260, 300],
+      "webhookId": "template-manager"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Validate template request\nconst input = $input.first().json;\nconst body = input.body || {};\n\n// Action validation\nconst action = body.action || 'get';\nif (!['get', 'list', 'save', 'delete', 'preview'].includes(action)) {\n  throw new Error('Invalid action. Must be: get, list, save, delete, or preview');\n}\n\n// Merchant ID validation\nconst merchant_id = body.merchant_id;\nif (!merchant_id) {\n  throw new Error('merchant_id is required');\n}\n\nconst uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;\nif (!uuidRegex.test(merchant_id)) {\n  throw new Error('Invalid merchant_id format');\n}\n\n// Template type validation for get/save/delete\nconst validTypes = [\n  'cart_reminder_1', 'cart_reminder_2', 'cart_reminder_3', 'cart_reminder_4',\n  'vip_reminder_1', 'vip_reminder_2', 'vip_reminder_3',\n  'payment_recovery_1', 'payment_recovery_2',\n  'last_chance', 'win_back'\n];\n\nif (['get', 'save', 'delete'].includes(action)) {\n  if (!body.template_type || !validTypes.includes(body.template_type)) {\n    throw new Error(`Invalid template_type. Must be one of: ${validTypes.join(', ')}`);\n  }\n}\n\n// Channel validation\nconst validChannels = ['email', 'sms', 'whatsapp'];\nif (['get', 'save', 'delete'].includes(action)) {\n  if (!body.channel || !validChannels.includes(body.channel)) {\n    throw new Error(`Invalid channel. Must be one of: ${validChannels.join(', ')}`);\n  }\n}\n\n// Save action requires content\nif (action === 'save') {\n  if (!body.name || !body.body) {\n    throw new Error('name and body are required for save action');\n  }\n  if (body.channel === 'email' && !body.subject) {\n    throw new Error('subject is required for email templates');\n  }\n}\n\n// Preview action requires sample data\nif (action === 'preview') {\n  if (!body.body) {\n    throw new Error('body is required for preview action');\n  }\n}\n\nreturn {\n  action,\n  merchant_id,\n  template_type: body.template_type || null,\n  channel: body.channel || null,\n  name: body.name || null,\n  subject: body.subject || null,\n  body: body.body || null,\n  html_body: body.html_body || null,\n  preview_data: body.preview_data || {\n    customer_name: 'John',\n    cart_items: '1x Widget Pro',\n    cart_total: '99.00',\n    discount_code: 'RECOVER10',\n    discount_percent: '10',\n    shop_name: 'Demo Store',\n    recovery_link: 'https://shop.example.com/recover/abc123',\n    unsubscribe_link: 'https://shop.example.com/unsubscribe/xyz'\n  }\n};"
+      },
+      "id": "validate-request",
+      "name": "Validate Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "action-get",
+              "leftValue": "={{ $json.action }}",
+              "rightValue": "get",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "route-action",
+      "name": "Route by Action",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3,
+      "position": [700, 300],
+      "outputs": ["Get", "List", "Save", "Delete", "Preview"]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT public.get_template(\n  '{{ $json.merchant_id }}'::UUID,\n  '{{ $json.template_type }}',\n  '{{ $json.channel }}'\n) as template",
+        "options": {}
+      },
+      "id": "get-template",
+      "name": "Get Template",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [920, 100],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM public.v_template_overview WHERE merchant_id = '{{ $('Validate Request').item.json.merchant_id }}'::UUID ORDER BY template_type, channel",
+        "options": {}
+      },
+      "id": "list-templates",
+      "name": "List Templates",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [920, 200],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT public.save_template(\n  '{{ $('Validate Request').item.json.merchant_id }}'::UUID,\n  '{{ $('Validate Request').item.json.template_type }}',\n  '{{ $('Validate Request').item.json.channel }}',\n  '{{ $('Validate Request').item.json.name.replace(/'/g, \"''\") }}',\n  {{ $('Validate Request').item.json.subject ? \"'\" + $('Validate Request').item.json.subject.replace(/'/g, \"''\") + \"'\" : 'NULL' }},\n  '{{ $('Validate Request').item.json.body.replace(/'/g, \"''\").replace(/\\n/g, '\\\\n') }}',\n  {{ $('Validate Request').item.json.html_body ? \"'\" + $('Validate Request').item.json.html_body.replace(/'/g, \"''\") + \"'\" : 'NULL' }}\n) as template_id",
+        "options": {}
+      },
+      "id": "save-template",
+      "name": "Save Template",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [920, 300],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE public.message_templates\nSET is_active = FALSE, status = 'archived', updated_at = NOW()\nWHERE merchant_id = '{{ $('Validate Request').item.json.merchant_id }}'::UUID\n  AND template_type = '{{ $('Validate Request').item.json.template_type }}'\n  AND channel = '{{ $('Validate Request').item.json.channel }}'\n  AND is_active = TRUE\nRETURNING id",
+        "options": {}
+      },
+      "id": "delete-template",
+      "name": "Delete Template",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [920, 400],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Preview template with sample data\nconst input = $('Validate Request').item.json;\nlet body = input.body;\nconst data = input.preview_data;\n\n// Replace all template variables\nconst variables = {\n  '{{customer_name}}': data.customer_name,\n  '{{cart_items}}': data.cart_items,\n  '{{cart_total}}': data.cart_total,\n  '{{discount_code}}': data.discount_code,\n  '{{discount_percent}}': data.discount_percent,\n  '{{shop_name}}': data.shop_name,\n  '{{recovery_link}}': data.recovery_link,\n  '{{unsubscribe_link}}': data.unsubscribe_link\n};\n\nfor (const [variable, value] of Object.entries(variables)) {\n  body = body.replace(new RegExp(variable.replace(/[{}]/g, '\\\\$&'), 'g'), value);\n}\n\nlet subject = input.subject || '';\nfor (const [variable, value] of Object.entries(variables)) {\n  subject = subject.replace(new RegExp(variable.replace(/[{}]/g, '\\\\$&'), 'g'), value);\n}\n\nreturn {\n  preview: {\n    subject: subject,\n    body: body,\n    channel: input.channel || 'email'\n  }\n};"
+      },
+      "id": "preview-template",
+      "name": "Preview Template",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [920, 500]
+    },
+    {
+      "parameters": {
+        "jsCode": "const template = $json.template;\n\nif (!template) {\n  return {\n    success: true,\n    template: null,\n    message: 'No custom template found. Using system default.'\n  };\n}\n\nreturn {\n  success: true,\n  template: template\n};"
+      },
+      "id": "format-get-response",
+      "name": "Format GET Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1140, 100]
+    },
+    {
+      "parameters": {
+        "jsCode": "const templates = $input.all().map(item => item.json);\n\nreturn {\n  success: true,\n  count: templates.length,\n  templates: templates\n};"
+      },
+      "id": "format-list-response",
+      "name": "Format List Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1140, 200]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "respond-success",
+      "name": "Respond Success",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1360, 200]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"success\": true,\n  \"template_id\": \"{{ $json.template_id }}\",\n  \"message\": \"Template saved successfully\"\n}",
+        "options": {}
+      },
+      "id": "respond-save-success",
+      "name": "Respond Save Success",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1140, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"success\": true,\n  \"deleted\": {{ $json.length > 0 }},\n  \"message\": {{ $json.length > 0 ? '\"Template archived successfully\"' : '\"No active template found\"' }}\n}",
+        "options": {}
+      },
+      "id": "respond-delete-success",
+      "name": "Respond Delete Success",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1140, 400]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"success\": true,\n  \"preview\": {{ JSON.stringify($json.preview) }}\n}",
+        "options": {}
+      },
+      "id": "respond-preview-success",
+      "name": "Respond Preview Success",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1140, 500]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"success\": false,\n  \"error\": \"{{ $json.message || 'Unknown error' }}\"\n}",
+        "options": {
+          "responseCode": 400
+        }
+      },
+      "id": "respond-error",
+      "name": "Respond Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [700, 600]
+    }
+  ],
+  "connections": {
+    "Template Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Request": {
+      "main": [
+        [
+          {
+            "node": "Route by Action",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route by Action": {
+      "main": [
+        [
+          {
+            "node": "Get Template",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "List Templates",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Save Template",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Delete Template",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Preview Template",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Template": {
+      "main": [
+        [
+          {
+            "node": "Format GET Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "List Templates": {
+      "main": [
+        [
+          {
+            "node": "Format List Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format GET Response": {
+      "main": [
+        [
+          {
+            "node": "Respond Success",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format List Response": {
+      "main": [
+        [
+          {
+            "node": "Respond Success",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save Template": {
+      "main": [
+        [
+          {
+            "node": "Respond Save Success",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Delete Template": {
+      "main": [
+        [
+          {
+            "node": "Respond Delete Success",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Preview Template": {
+      "main": [
+        [
+          {
+            "node": "Respond Preview Success",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "Revenue Recovery Engine"
+    },
+    {
+      "name": "Phase 1"
+    },
+    {
+      "name": "Merchant Control"
+    }
+  ],
+  "triggerCount": 0,
+  "pinData": {},
+  "notes": "## Template Manager Workflow\n\n### Purpose\nManages message templates with versioning and preview.\n\n### Setup Instructions\n1. Replace SUPABASE_CREDENTIALS_ID with your Supabase PostgreSQL credential ID\n2. Configure webhook authentication (headerAuth)\n\n### Actions\n\n**Get Template**\n```json\n{\n  \"action\": \"get\",\n  \"merchant_id\": \"uuid\",\n  \"template_type\": \"cart_reminder_1\",\n  \"channel\": \"email\"\n}\n```\n\n**List Templates**\n```json\n{\n  \"action\": \"list\",\n  \"merchant_id\": \"uuid\"\n}\n```\n\n**Save Template**\n```json\n{\n  \"action\": \"save\",\n  \"merchant_id\": \"uuid\",\n  \"template_type\": \"cart_reminder_1\",\n  \"channel\": \"email\",\n  \"name\": \"My Custom Reminder\",\n  \"subject\": \"Don't forget your cart!\",\n  \"body\": \"Hi {{customer_name}}, your {{cart_items}} are waiting...\",\n  \"html_body\": \"<html>...</html>\"\n}\n```\n\n**Delete Template**\n```json\n{\n  \"action\": \"delete\",\n  \"merchant_id\": \"uuid\",\n  \"template_type\": \"cart_reminder_1\",\n  \"channel\": \"email\"\n}\n```\n\n**Preview Template**\n```json\n{\n  \"action\": \"preview\",\n  \"body\": \"Hi {{customer_name}}, your cart is waiting!\",\n  \"subject\": \"{{discount_percent}}% off your cart\",\n  \"channel\": \"email\",\n  \"preview_data\": {\n    \"customer_name\": \"Jane\",\n    \"discount_percent\": \"15\"\n  }\n}\n```\n\n### Available Variables\n- {{customer_name}}\n- {{cart_items}}\n- {{cart_total}}\n- {{discount_code}}\n- {{discount_percent}}\n- {{shop_name}}\n- {{recovery_link}}\n- {{unsubscribe_link}}"
+}

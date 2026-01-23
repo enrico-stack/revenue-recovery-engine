@@ -78,13 +78,54 @@
     },
     {
       "parameters": {
-        "jsCode": "// Determine action based on sequence type and current step\nconst caseData = $input.first().json;\n\n// Standard sequence timing and actions\nconst standardSequence = [\n  { step: 0, delay_hours: 0, action: 'email', template: 'reminder_1', discount: 5 },\n  { step: 1, delay_hours: 24, action: 'email', template: 'reminder_2', discount: 10 },\n  { step: 2, delay_hours: 48, action: 'email', template: 'final_chance', discount: 15 },\n  { step: 3, delay_hours: 72, action: 'expire', template: null, discount: 0 }\n];\n\n// VIP sequence (faster, more aggressive)\nconst vipSequence = [\n  { step: 0, delay_hours: 0, action: 'email+sms', template: 'vip_reminder_1', discount: 10 },\n  { step: 1, delay_hours: 4, action: 'slack_alert', template: null, discount: 0 },\n  { step: 2, delay_hours: 24, action: 'whatsapp', template: 'vip_reminder_2', discount: 15 },\n  { step: 3, delay_hours: 48, action: 'email', template: 'vip_final', discount: 20 },\n  { step: 4, delay_hours: 72, action: 'expire', template: null, discount: 0 }\n];\n\n// Payment failure sequence\nconst paymentSequence = [\n  { step: 0, delay_hours: 0, action: 'email', template: 'payment_failed', discount: 0 },\n  { step: 1, delay_hours: 24, action: 'sms', template: 'payment_reminder', discount: 0 },\n  { step: 2, delay_hours: 72, action: 'email', template: 'payment_final', discount: 5 },\n  { step: 3, delay_hours: 96, action: 'expire', template: null, discount: 0 }\n];\n\n// Select sequence based on type\nlet sequence;\nswitch (caseData.sequence_type) {\n  case 'vip':\n    sequence = vipSequence;\n    break;\n  case 'payment_failure':\n    sequence = paymentSequence;\n    break;\n  default:\n    sequence = standardSequence;\n}\n\nconst currentStep = caseData.current_step || 0;\nconst stepConfig = sequence[currentStep] || sequence[sequence.length - 1];\nconst nextStepConfig = sequence[currentStep + 1];\n\n// Calculate next action time\nlet nextActionAt = null;\nif (nextStepConfig && stepConfig.action !== 'expire') {\n  nextActionAt = new Date();\n  nextActionAt.setHours(nextActionAt.getHours() + nextStepConfig.delay_hours);\n}\n\nreturn {\n  case_id: caseData.case_id,\n  customer_id: caseData.customer_id,\n  customer_email: caseData.customer_email,\n  customer_phone: caseData.customer_phone,\n  customer_name: caseData.customer_first_name || 'Customer',\n  \n  sequence_type: caseData.sequence_type,\n  current_step: currentStep,\n  \n  // Action details\n  action: stepConfig.action,\n  template_type: stepConfig.template,\n  discount_percent: stepConfig.discount,\n  \n  // Cart data\n  cart_value: parseFloat(caseData.cart_value) || 0,\n  cart_data: caseData.cart_data,\n  recovery_score: parseFloat(caseData.recovery_score) || 50,\n  \n  // Channel availability\n  email_opt_in: caseData.email_opt_in,\n  sms_opt_in: caseData.sms_opt_in,\n  whatsapp_opt_in: caseData.whatsapp_opt_in,\n  \n  // Next step\n  next_action_at: nextActionAt ? nextActionAt.toISOString() : null,\n  should_expire: stepConfig.action === 'expire',\n  \n  // Original case type\n  case_type: caseData.case_type\n};"
+        "operation": "executeQuery",
+        "query": "SELECT public.get_merchant_settings('{{ $json.merchant_id }}'::UUID) as settings",
+        "options": {}
+      },
+      "id": "get-merchant-settings",
+      "name": "Get Merchant Settings",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1140, 200],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.N8N_WEBHOOK_BASE_URL }}/webhook/discount-rules/evaluate",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"merchant_id\": \"{{ $('Process Each Case').item.json.merchant_id }}\",\n  \"cart_value\": {{ $('Process Each Case').item.json.cart_value || 0 }},\n  \"customer_segment\": \"{{ $('Process Each Case').item.json.customer_tier || 'standard' }}\",\n  \"hours_since_abandon\": {{ Math.round((Date.now() - new Date($('Process Each Case').item.json.created_at).getTime()) / (1000 * 60 * 60)) }},\n  \"touch_number\": {{ ($('Process Each Case').item.json.current_step || 0) + 1 }},\n  \"recovery_score\": {{ $('Process Each Case').item.json.recovery_score || 50 }},\n  \"product_categories\": {{ JSON.stringify($('Process Each Case').item.json.cart_data?.categories || []) }}\n}",
+        "options": {}
+      },
+      "id": "evaluate-discount-rules",
+      "name": "Evaluate Discount Rules",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1360, 200],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "N8N_INTERNAL_AUTH_ID",
+          "name": "n8n Internal Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Determine action based on sequence type, settings, and discount rules\nconst caseData = $('Process Each Case').item.json;\nconst settingsResult = $('Get Merchant Settings').item.json;\nconst discountResult = $input.first().json;\n\n// Parse merchant settings\nlet settings = {};\ntry {\n  settings = typeof settingsResult.settings === 'string' \n    ? JSON.parse(settingsResult.settings) \n    : settingsResult.settings || {};\n} catch (e) {\n  settings = { recovery_mode: 'balanced', max_discount_percent: 20 };\n}\n\n// Get discount from rule engine or use defaults\nconst ruleDiscount = discountResult.discount || {};\nlet discountPercent = ruleDiscount.discount_percent || 0;\nlet discountType = ruleDiscount.discount_type || 'percentage';\n\n// Define sequence configurations based on recovery mode\nconst getSequence = (mode, seqType) => {\n  const baseDelays = {\n    aggressive: { first: 0, second: 12, third: 24, expire: 48 },\n    balanced: { first: 0, second: 24, third: 48, expire: 72 },\n    margin: { first: 0, second: 48, third: 96, expire: 120 }\n  };\n  \n  const delays = baseDelays[mode] || baseDelays.balanced;\n  \n  // Standard sequence\n  const standardSequence = [\n    { step: 0, delay_hours: delays.first, action: 'email', template: 'reminder_1' },\n    { step: 1, delay_hours: delays.second, action: 'email', template: 'reminder_2' },\n    { step: 2, delay_hours: delays.third, action: 'email', template: 'final_chance' },\n    { step: 3, delay_hours: delays.expire, action: 'expire', template: null }\n  ];\n  \n  // VIP sequence (faster, more aggressive)\n  const vipSequence = [\n    { step: 0, delay_hours: 0, action: 'email+sms', template: 'vip_reminder_1' },\n    { step: 1, delay_hours: 4, action: 'slack_alert', template: null },\n    { step: 2, delay_hours: 24, action: 'whatsapp', template: 'vip_reminder_2' },\n    { step: 3, delay_hours: 48, action: 'email', template: 'vip_final' },\n    { step: 4, delay_hours: 72, action: 'expire', template: null }\n  ];\n  \n  // Payment failure sequence\n  const paymentSequence = [\n    { step: 0, delay_hours: 0, action: 'email', template: 'payment_failed' },\n    { step: 1, delay_hours: 24, action: 'sms', template: 'payment_reminder' },\n    { step: 2, delay_hours: 72, action: 'email', template: 'payment_final' },\n    { step: 3, delay_hours: 96, action: 'expire', template: null }\n  ];\n  \n  // Gentle sequence for margin mode\n  const gentleSequence = [\n    { step: 0, delay_hours: 0, action: 'email', template: 'gentle_reminder' },\n    { step: 1, delay_hours: 72, action: 'email', template: 'gentle_followup' },\n    { step: 2, delay_hours: 120, action: 'expire', template: null }\n  ];\n  \n  switch (seqType) {\n    case 'vip': return vipSequence;\n    case 'payment_failure': return paymentSequence;\n    case 'gentle': case 'minimal': return gentleSequence;\n    default: return standardSequence;\n  }\n};\n\nconst sequence = getSequence(settings.recovery_mode || 'balanced', caseData.sequence_type);\nconst currentStep = caseData.current_step || 0;\nconst stepConfig = sequence[currentStep] || sequence[sequence.length - 1];\nconst nextStepConfig = sequence[currentStep + 1];\n\n// Calculate next action time based on step delays\nlet nextActionAt = null;\nif (nextStepConfig && stepConfig.action !== 'expire') {\n  nextActionAt = new Date();\n  nextActionAt.setHours(nextActionAt.getHours() + nextStepConfig.delay_hours);\n}\n\n// Build available channels based on settings\nconst availableChannels = [];\nif (settings.email_enabled !== false) availableChannels.push('email');\nif (settings.sms_enabled === true) availableChannels.push('sms');\nif (settings.whatsapp_enabled === true) availableChannels.push('whatsapp');\n\n// Filter action based on available channels\nlet action = stepConfig.action;\nif (action === 'email+sms' && !availableChannels.includes('sms')) {\n  action = 'email';\n}\nif (action === 'whatsapp' && !availableChannels.includes('whatsapp')) {\n  action = 'email'; // fallback to email\n}\nif (action === 'sms' && !availableChannels.includes('sms')) {\n  action = 'email'; // fallback to email\n}\n\n// Final discount check against max\nif (discountPercent > (settings.max_discount_percent || 20)) {\n  discountPercent = settings.max_discount_percent || 20;\n}\n\nreturn {\n  case_id: caseData.case_id,\n  customer_id: caseData.customer_id,\n  merchant_id: caseData.merchant_id,\n  customer_email: caseData.customer_email,\n  customer_phone: caseData.customer_phone,\n  customer_name: caseData.customer_first_name || 'Customer',\n  \n  // Sequence info\n  sequence_type: caseData.sequence_type,\n  current_step: currentStep,\n  recovery_mode: settings.recovery_mode || 'balanced',\n  \n  // Action details\n  action: action,\n  template_type: stepConfig.template,\n  \n  // Discount from rule engine\n  discount_percent: discountPercent,\n  discount_type: discountType,\n  discount_rule_id: ruleDiscount.rule_id,\n  discount_rule_name: ruleDiscount.rule_name,\n  free_shipping: ruleDiscount.free_shipping || false,\n  \n  // Cart data\n  cart_value: parseFloat(caseData.cart_value) || 0,\n  cart_data: caseData.cart_data,\n  recovery_score: parseFloat(caseData.recovery_score) || 50,\n  \n  // Channel availability (from settings)\n  email_opt_in: caseData.email_opt_in && settings.email_enabled !== false,\n  sms_opt_in: caseData.sms_opt_in && settings.sms_enabled === true,\n  whatsapp_opt_in: caseData.whatsapp_opt_in && settings.whatsapp_enabled === true,\n  available_channels: availableChannels,\n  \n  // AI tone from settings\n  ai_tone: settings.ai_tone || 'friendly',\n  \n  // Next step\n  next_action_at: nextActionAt ? nextActionAt.toISOString() : null,\n  should_expire: action === 'expire',\n  \n  // Original case type\n  case_type: caseData.case_type\n};"
       },
       "id": "determine-action",
       "name": "Determine Action",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [1140, 200]
+      "position": [1580, 200]
     },
     {
       "parameters": {
@@ -113,7 +154,7 @@
       "name": "Should Continue?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2,
-      "position": [1360, 200]
+      "position": [1800, 200]
     },
     {
       "parameters": {
@@ -239,7 +280,7 @@
       "name": "Route by Action",
       "type": "n8n-nodes-base.switch",
       "typeVersion": 3,
-      "position": [1580, 100]
+      "position": [2020, 100]
     },
     {
       "parameters": {
@@ -251,7 +292,7 @@
       "name": "Generate Discount Code",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.5,
-      "position": [1800, 0],
+      "position": [2240, 0],
       "credentials": {
         "postgres": {
           "id": "SUPABASE_CREDENTIALS_ID",
@@ -267,14 +308,37 @@
         "genericAuthType": "httpHeaderAuth",
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={\n  \"case_id\": \"{{ $('Determine Action').item.json.case_id }}\",\n  \"customer_id\": \"{{ $('Determine Action').item.json.customer_id }}\",\n  \"customer_email\": \"{{ $('Determine Action').item.json.customer_email }}\",\n  \"customer_name\": \"{{ $('Determine Action').item.json.customer_name }}\",\n  \"template_type\": \"{{ $('Determine Action').item.json.template_type }}\",\n  \"cart_value\": {{ $('Determine Action').item.json.cart_value }},\n  \"cart_currency\": \"EUR\",\n  \"cart_items\": {{ JSON.stringify($('Determine Action').item.json.cart_data?.items || []) }},\n  \"abandoned_url\": \"{{ $('Determine Action').item.json.cart_data?.abandoned_url || '' }}\",\n  \"discount_code\": \"{{ $json.result?.code || '' }}\",\n  \"discount_percent\": {{ $('Determine Action').item.json.discount_percent }},\n  \"sequence_step\": {{ $('Determine Action').item.json.current_step }}\n}",
+        "jsonBody": "={\n  \"case_id\": \"{{ $('Determine Action').item.json.case_id }}\",\n  \"customer_id\": \"{{ $('Determine Action').item.json.customer_id }}\",\n  \"customer_email\": \"{{ $('Determine Action').item.json.customer_email }}\",\n  \"customer_name\": \"{{ $('Determine Action').item.json.customer_name }}\",\n  \"template_type\": \"{{ $('Determine Action').item.json.template_type }}\",\n  \"cart_value\": {{ $('Determine Action').item.json.cart_value }},\n  \"cart_currency\": \"EUR\",\n  \"cart_items\": {{ JSON.stringify($('Determine Action').item.json.cart_data?.items || []) }},\n  \"abandoned_url\": \"{{ $('Determine Action').item.json.cart_data?.abandoned_url || '' }}\",\n  \"discount_code\": \"{{ $json.result?.code || '' }}\",\n  \"discount_percent\": {{ $('Determine Action').item.json.discount_percent }},\n  \"free_shipping\": {{ $('Determine Action').item.json.free_shipping }},\n  \"sequence_step\": {{ $('Determine Action').item.json.current_step }},\n  \"ai_tone\": \"{{ $('Determine Action').item.json.ai_tone }}\",\n  \"recovery_mode\": \"{{ $('Determine Action').item.json.recovery_mode }}\"\n}",
         "options": {}
       },
       "id": "send-email",
       "name": "Send Email",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [2020, 0],
+      "position": [2460, 0],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "N8N_INTERNAL_AUTH_ID",
+          "name": "n8n Internal Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.N8N_WEBHOOK_BASE_URL }}/webhook/recovery-feed/log",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"merchant_id\": \"{{ $('Determine Action').item.json.merchant_id }}\",\n  \"event_type\": \"message_sent\",\n  \"case_id\": \"{{ $('Determine Action').item.json.case_id }}\",\n  \"customer_id\": \"{{ $('Determine Action').item.json.customer_id }}\",\n  \"title\": \"Recovery email sent\",\n  \"description\": \"Step {{ $('Determine Action').item.json.current_step + 1 }} email sent to {{ $('Determine Action').item.json.customer_email }} with {{ $('Determine Action').item.json.discount_percent }}% discount\",\n  \"importance\": \"normal\",\n  \"metadata\": {\n    \"channel\": \"email\",\n    \"template\": \"{{ $('Determine Action').item.json.template_type }}\",\n    \"discount\": {{ $('Determine Action').item.json.discount_percent }},\n    \"rule_used\": \"{{ $('Determine Action').item.json.discount_rule_name || 'default' }}\"\n  }\n}",
+        "options": {}
+      },
+      "id": "log-email-event",
+      "name": "Log Feed Event",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2680, 0],
       "credentials": {
         "httpHeaderAuth": {
           "id": "N8N_INTERNAL_AUTH_ID",
@@ -294,7 +358,8 @@
             "id": "={{ $('Determine Action').item.json.case_id }}",
             "current_step": "={{ $('Determine Action').item.json.current_step + 1 }}",
             "next_action_at": "={{ $('Determine Action').item.json.next_action_at }}",
-            "current_discount_percent": "={{ $('Determine Action').item.json.discount_percent }}"
+            "current_discount_percent": "={{ $('Determine Action').item.json.discount_percent }}",
+            "metadata": "={{ JSON.stringify({ ...(JSON.parse($('Determine Action').item.json.cart_data?.metadata || '{}') || {}), last_discount_rule: $('Determine Action').item.json.discount_rule_name, last_action: $('Determine Action').item.json.action }) }}"
           }
         },
         "options": {}
@@ -303,7 +368,7 @@
       "name": "Update Case Progress",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.5,
-      "position": [2240, 100],
+      "position": [2900, 100],
       "credentials": {
         "postgres": {
           "id": "SUPABASE_CREDENTIALS_ID",
@@ -330,11 +395,34 @@
       "name": "Expire Case",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.5,
-      "position": [1580, 400],
+      "position": [2020, 400],
       "credentials": {
         "postgres": {
           "id": "SUPABASE_CREDENTIALS_ID",
           "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.N8N_WEBHOOK_BASE_URL }}/webhook/recovery-feed/log",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"merchant_id\": \"{{ $('Determine Action').item.json.merchant_id }}\",\n  \"event_type\": \"case_expired\",\n  \"case_id\": \"{{ $('Determine Action').item.json.case_id }}\",\n  \"customer_id\": \"{{ $('Determine Action').item.json.customer_id }}\",\n  \"title\": \"Recovery case expired\",\n  \"description\": \"Cart €{{ $('Determine Action').item.json.cart_value }} - sequence completed without recovery\",\n  \"importance\": \"low\",\n  \"metadata\": {\n    \"cart_value\": {{ $('Determine Action').item.json.cart_value }},\n    \"steps_completed\": {{ $('Determine Action').item.json.current_step }},\n    \"recovery_mode\": \"{{ $('Determine Action').item.json.recovery_mode }}\"\n  }\n}",
+        "options": {}
+      },
+      "id": "log-expire-event",
+      "name": "Log Expire Event",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2240, 400],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "N8N_INTERNAL_AUTH_ID",
+          "name": "n8n Internal Auth"
         }
       }
     },
@@ -344,7 +432,7 @@
       "name": "Done",
       "type": "n8n-nodes-base.noOp",
       "typeVersion": 1,
-      "position": [2460, 200]
+      "position": [3120, 200]
     },
     {
       "parameters": {},
@@ -356,7 +444,7 @@
     },
     {
       "parameters": {
-        "content": "### SMS Channel (Phase 2)\nSMS sending via Twilio will be added in Phase 2",
+        "content": "### SMS Channel\nSMS sending via Twilio - route here when action is 'sms'",
         "height": 100,
         "width": 200,
         "color": 6
@@ -365,11 +453,11 @@
       "name": "SMS Placeholder",
       "type": "n8n-nodes-base.stickyNote",
       "typeVersion": 1,
-      "position": [1800, 120]
+      "position": [2240, 120]
     },
     {
       "parameters": {
-        "content": "### WhatsApp Channel (Phase 2)\nWhatsApp sending via Twilio will be added in Phase 2",
+        "content": "### WhatsApp Channel\nWhatsApp sending via Meta API - route here when action is 'whatsapp'",
         "height": 100,
         "width": 200,
         "color": 6
@@ -378,11 +466,11 @@
       "name": "WhatsApp Placeholder",
       "type": "n8n-nodes-base.stickyNote",
       "typeVersion": 1,
-      "position": [1800, 240]
+      "position": [2240, 240]
     },
     {
       "parameters": {
-        "content": "### Slack VIP Alert (Phase 4)\nSlack alerts for VIP carts will be added in Phase 4",
+        "content": "### Slack VIP Alert\nSlack alerts for VIP carts - route here for high-value notifications",
         "height": 100,
         "width": 200,
         "color": 6
@@ -391,7 +479,7 @@
       "name": "Slack Placeholder",
       "type": "n8n-nodes-base.stickyNote",
       "typeVersion": 1,
-      "position": [1800, 360]
+      "position": [2240, 360]
     }
   ],
   "connections": {
@@ -439,7 +527,7 @@
       "main": [
         [
           {
-            "node": "Determine Action",
+            "node": "Get Merchant Settings",
             "type": "main",
             "index": 0
           }
@@ -447,6 +535,28 @@
         [
           {
             "node": "Done",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Merchant Settings": {
+      "main": [
+        [
+          {
+            "node": "Evaluate Discount Rules",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Evaluate Discount Rules": {
+      "main": [
+        [
+          {
+            "node": "Determine Action",
             "type": "main",
             "index": 0
           }
@@ -519,6 +629,17 @@
       "main": [
         [
           {
+            "node": "Log Feed Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Feed Event": {
+      "main": [
+        [
+          {
             "node": "Update Case Progress",
             "type": "main",
             "index": 0
@@ -538,6 +659,17 @@
       ]
     },
     "Expire Case": {
+      "main": [
+        [
+          {
+            "node": "Log Expire Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Expire Event": {
       "main": [
         [
           {
@@ -564,9 +696,12 @@
     },
     {
       "name": "Sequence"
+    },
+    {
+      "name": "Merchant Control"
     }
   ],
   "triggerCount": 1,
   "pinData": {},
-  "notes": "## Standard Cart Recovery Sequence\n\n### How it Works:\n1. Runs every 5 minutes via schedule\n2. Queries for recovery cases where next_action_at <= now\n3. Processes each case based on sequence type and current step\n4. Sends appropriate communication (email, SMS, etc.)\n5. Updates case progress and schedules next action\n\n### Standard Sequence:\n- Step 0 (0h): Email reminder + 5% off\n- Step 1 (24h): Email reminder + 10% off\n- Step 2 (48h): Final chance email + 15% off\n- Step 3 (72h): Expire case\n\n### VIP Sequence:\n- Step 0 (0h): Email + SMS + 10% off\n- Step 1 (4h): Slack alert for human follow-up\n- Step 2 (24h): WhatsApp + 15% off\n- Step 3 (48h): Final email + 20% off\n- Step 4 (72h): Expire case\n\n### Payment Failure Sequence:\n- Step 0 (0h): Payment failed email\n- Step 1 (24h): SMS reminder\n- Step 2 (72h): Final email + 5% off\n- Step 3 (96h): Expire case"
+  "notes": "## Standard Cart Recovery Sequence (with Merchant Settings)\n\n### How it Works:\n1. Runs every 5 minutes via schedule\n2. Queries for recovery cases where next_action_at <= now\n3. **Loads merchant settings** to determine recovery mode and channel availability\n4. **Calls discount rule engine** (RRE-72) to get dynamic discounts\n5. Processes each case based on sequence type and current step\n6. Sends appropriate communication (email, SMS, etc.)\n7. **Logs events to recovery feed** (RRE-73)\n8. Updates case progress and schedules next action\n\n### Merchant Settings Integration:\n- **Recovery Mode** adjusts sequence timing:\n  - Aggressive: 0h → 12h → 24h → 48h expire\n  - Balanced: 0h → 24h → 48h → 72h expire\n  - Margin: 0h → 48h → 96h → 120h expire\n- **Channel toggles** filter available actions\n- **Max discount** enforced on all offers\n- **AI tone** passed to email templates\n\n### Discount Rule Engine:\nInstead of hardcoded discounts, calls RRE-72 with:\n- cart_value\n- customer_segment\n- hours_since_abandon\n- touch_number\n- recovery_score\n- product_categories\n\n### Sequence Types:\n- **standard**: Default 3-email sequence\n- **vip**: Fast 4-touch with SMS/WhatsApp\n- **payment_failure**: Payment-focused messaging\n- **gentle/minimal**: Conservative for margin mode\n\n### Recovery Feed:\nAll actions logged to feed for real-time dashboard visibility."
 }

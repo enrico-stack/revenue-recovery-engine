@@ -1,0 +1,320 @@
+{
+  "name": "RRE-99-Compliance-Handler",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "compliance-webhook",
+        "options": {
+          "responseMode": "responseNode"
+        }
+      },
+      "id": "webhook-trigger",
+      "name": "Compliance Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [260, 300],
+      "webhookId": "compliance-webhook"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Detect webhook source and normalize payload\nconst input = $input.first().json;\nconst headers = $input.first().headers || {};\n\nlet source = 'unknown';\nlet event_type = null;\nlet email = null;\nlet phone = null;\nlet suppression_type = null;\nlet reason = null;\nlet error_code = null;\nlet source_reference = null;\nlet channel = null;\nlet is_permanent = false;\n\n// Detect Resend webhooks\nif (input.type && input.type.startsWith('email.')) {\n  source = 'resend_webhook';\n  channel = 'email';\n  event_type = input.type;\n  email = input.data?.to?.[0] || input.data?.email;\n  source_reference = input.data?.email_id;\n  \n  switch (input.type) {\n    case 'email.bounced':\n      suppression_type = input.data?.bounce?.type === 'hard' ? 'hard_bounce' : 'soft_bounce';\n      is_permanent = input.data?.bounce?.type === 'hard';\n      reason = input.data?.bounce?.message;\n      error_code = input.data?.bounce?.code;\n      break;\n    case 'email.complained':\n      suppression_type = 'spam_complaint';\n      is_permanent = true;\n      reason = 'User marked email as spam';\n      break;\n    case 'email.unsubscribed':\n      suppression_type = 'unsubscribe';\n      is_permanent = true;\n      reason = 'User clicked unsubscribe link';\n      break;\n    default:\n      // Other events (delivered, opened, clicked) - don't suppress\n      event_type = null;\n  }\n}\n\n// Detect Twilio webhooks (SMS)\nelse if (input.MessageStatus || input.SmsStatus) {\n  source = 'twilio_webhook';\n  channel = 'sms';\n  phone = input.To || input.From;\n  source_reference = input.MessageSid || input.SmsSid;\n  event_type = input.MessageStatus || input.SmsStatus;\n  \n  switch (event_type) {\n    case 'undelivered':\n    case 'failed':\n      suppression_type = 'soft_bounce';\n      error_code = input.ErrorCode;\n      reason = input.ErrorMessage || `SMS failed: ${input.ErrorCode}`;\n      // Make permanent if certain error codes\n      is_permanent = ['30003', '30004', '30005', '30006'].includes(input.ErrorCode);\n      if (is_permanent) suppression_type = 'invalid_number';\n      break;\n    default:\n      event_type = null;\n  }\n}\n\n// Detect Twilio STOP replies (inbound SMS)\nelse if (input.Body && input.From && typeof input.Body === 'string') {\n  const stopWords = ['STOP', 'STOPALL', 'UNSUBSCRIBE', 'CANCEL', 'END', 'QUIT'];\n  const messageBody = input.Body.trim().toUpperCase();\n  \n  if (stopWords.includes(messageBody)) {\n    source = 'twilio_webhook';\n    channel = 'sms';\n    phone = input.From;\n    source_reference = input.MessageSid;\n    event_type = 'stop_reply';\n    suppression_type = 'stop_reply';\n    is_permanent = true;\n    reason = `STOP reply received: \"${input.Body}\"`;\n  }\n}\n\n// Detect Meta/WhatsApp webhooks\nelse if (input.entry || input.object === 'whatsapp_business_account') {\n  source = 'meta_webhook';\n  channel = 'whatsapp';\n  \n  // Handle status updates\n  const changes = input.entry?.[0]?.changes?.[0];\n  const statuses = changes?.value?.statuses?.[0];\n  const messages = changes?.value?.messages?.[0];\n  \n  if (statuses) {\n    event_type = statuses.status;\n    phone = statuses.recipient_id;\n    source_reference = statuses.id;\n    \n    if (statuses.status === 'failed') {\n      suppression_type = 'soft_bounce';\n      error_code = statuses.errors?.[0]?.code;\n      reason = statuses.errors?.[0]?.message || 'WhatsApp message failed';\n      // Certain error codes indicate permanent issues\n      const permanentCodes = ['131047', '131026', '131051'];\n      is_permanent = permanentCodes.includes(error_code);\n      if (is_permanent) suppression_type = 'blocked';\n    }\n  }\n  \n  // Handle inbound STOP messages\n  if (messages && messages.type === 'text') {\n    const stopWords = ['STOP', 'STOPALL', 'UNSUBSCRIBE', 'CANCEL', 'END', 'QUIT'];\n    const messageBody = messages.text?.body?.trim().toUpperCase();\n    \n    if (stopWords.includes(messageBody)) {\n      phone = messages.from;\n      source_reference = messages.id;\n      event_type = 'stop_reply';\n      suppression_type = 'stop_reply';\n      is_permanent = true;\n      reason = `WhatsApp STOP reply: \"${messages.text?.body}\"`;\n    }\n  }\n}\n\nreturn {\n  source: source,\n  channel: channel,\n  event_type: event_type,\n  email: email,\n  phone: phone,\n  suppression_type: suppression_type,\n  reason: reason,\n  error_code: error_code,\n  source_reference: source_reference,\n  is_permanent: is_permanent,\n  should_suppress: suppression_type !== null,\n  raw_payload: input\n};"
+      },
+      "id": "detect-source",
+      "name": "Detect Source & Parse",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "should-suppress",
+              "leftValue": "={{ $json.should_suppress }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-should-suppress",
+      "name": "Should Suppress?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [700, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT public.add_to_suppression(\n  {{ $json.email ? \"'\" + $json.email + \"'\" : 'NULL' }},\n  {{ $json.phone ? \"'\" + $json.phone + \"'\" : 'NULL' }},\n  NULL,\n  '{{ $json.channel }}',\n  '{{ $json.suppression_type }}',\n  '{{ $json.source }}',\n  {{ $json.source_reference ? \"'\" + $json.source_reference + \"'\" : 'NULL' }},\n  {{ $json.reason ? \"'\" + $json.reason.replace(/'/g, \"''\") + \"'\" : 'NULL' }},\n  {{ $json.error_code ? \"'\" + $json.error_code + \"'\" : 'NULL' }},\n  {{ $json.is_permanent }},\n  NULL\n) as suppression_id",
+        "options": {}
+      },
+      "id": "add-suppression",
+      "name": "Add to Suppression",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [920, 200],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "is-stop-reply",
+              "leftValue": "={{ $('Detect Source & Parse').item.json.suppression_type }}",
+              "rightValue": "stop_reply",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "is-stop-reply",
+      "name": "Is STOP Reply?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1140, 200]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT public.process_stop_reply(\n  '{{ $('Detect Source & Parse').item.json.phone }}',\n  '{{ $('Detect Source & Parse').item.json.channel }}',\n  {{ $('Detect Source & Parse').item.json.reason ? \"'\" + $('Detect Source & Parse').item.json.reason.replace(/'/g, \"''\") + \"'\" : 'NULL' }}\n) as result",
+        "options": {}
+      },
+      "id": "process-stop-reply",
+      "name": "Process STOP Reply",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1360, 100],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT public.record_consent(\n  NULL,\n  {{ $('Detect Source & Parse').item.json.email ? \"'\" + $('Detect Source & Parse').item.json.email + \"'\" : 'NULL' }},\n  {{ $('Detect Source & Parse').item.json.phone ? \"'\" + $('Detect Source & Parse').item.json.phone + \"'\" : 'NULL' }},\n  '{{ $('Detect Source & Parse').item.json.channel }}',\n  'marketing',\n  'revoked',\n  'Opted out via {{ $('Detect Source & Parse').item.json.suppression_type.replace(/_/g, \" \") }}',\n  '1.0',\n  '{{ $('Detect Source & Parse').item.json.source }}',\n  NULL,\n  NULL,\n  NULL\n) as consent_id",
+        "options": {}
+      },
+      "id": "record-consent-revocation",
+      "name": "Record Consent Revocation",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1360, 300],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "channel": "#compliance-alerts",
+        "text": "=:rotating_light: *Compliance Event*\n\n*Type:* {{ $('Detect Source & Parse').item.json.suppression_type }}\n*Channel:* {{ $('Detect Source & Parse').item.json.channel }}\n*Contact:* {{ $('Detect Source & Parse').item.json.email || $('Detect Source & Parse').item.json.phone }}\n*Reason:* {{ $('Detect Source & Parse').item.json.reason || 'N/A' }}\n*Permanent:* {{ $('Detect Source & Parse').item.json.is_permanent ? 'Yes' : 'No' }}\n*Source:* {{ $('Detect Source & Parse').item.json.source }}",
+        "otherOptions": {}
+      },
+      "id": "slack-alert",
+      "name": "Slack Alert",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [1580, 200],
+      "credentials": {
+        "slackApi": {
+          "id": "SLACK_CREDENTIALS_ID",
+          "name": "Slack"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"success\": true,\n  \"action\": \"suppressed\",\n  \"suppression_id\": \"{{ $('Add to Suppression').item.json.suppression_id }}\",\n  \"channel\": \"{{ $('Detect Source & Parse').item.json.channel }}\",\n  \"type\": \"{{ $('Detect Source & Parse').item.json.suppression_type }}\",\n  \"is_permanent\": {{ $('Detect Source & Parse').item.json.is_permanent }}\n}",
+        "options": {}
+      },
+      "id": "respond-suppressed",
+      "name": "Respond Suppressed",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1800, 200]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"success\": true,\n  \"action\": \"ignored\",\n  \"source\": \"{{ $json.source }}\",\n  \"event_type\": \"{{ $json.event_type || 'unknown' }}\",\n  \"reason\": \"Event does not require suppression\"\n}",
+        "options": {}
+      },
+      "id": "respond-ignored",
+      "name": "Respond Ignored",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [920, 400]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"success\": false,\n  \"error\": \"{{ $json.message || 'Unknown error' }}\"\n}",
+        "options": {
+          "responseCode": 500
+        }
+      },
+      "id": "respond-error",
+      "name": "Respond Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [700, 500]
+    }
+  ],
+  "connections": {
+    "Compliance Webhook": {
+      "main": [
+        [
+          {
+            "node": "Detect Source & Parse",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Detect Source & Parse": {
+      "main": [
+        [
+          {
+            "node": "Should Suppress?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Should Suppress?": {
+      "main": [
+        [
+          {
+            "node": "Add to Suppression",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Ignored",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Add to Suppression": {
+      "main": [
+        [
+          {
+            "node": "Is STOP Reply?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is STOP Reply?": {
+      "main": [
+        [
+          {
+            "node": "Process STOP Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Record Consent Revocation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Process STOP Reply": {
+      "main": [
+        [
+          {
+            "node": "Slack Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record Consent Revocation": {
+      "main": [
+        [
+          {
+            "node": "Slack Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Slack Alert": {
+      "main": [
+        [
+          {
+            "node": "Respond Suppressed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "Revenue Recovery Engine"
+    },
+    {
+      "name": "Phase 6"
+    },
+    {
+      "name": "Compliance"
+    }
+  ],
+  "triggerCount": 0,
+  "pinData": {},
+  "notes": "## Compliance Handler Workflow\n\n### Purpose\nCentral webhook handler for all email/SMS/WhatsApp provider events. Auto-detects source and processes:\n- Bounces (hard/soft)\n- Spam complaints\n- Unsubscribes\n- STOP replies\n- Delivery failures\n\n### Setup Instructions\n1. Replace SUPABASE_CREDENTIALS_ID with your Supabase PostgreSQL credential ID\n2. Replace SLACK_CREDENTIALS_ID with your Slack credential ID\n3. Configure the webhook URL in each provider:\n   - Resend: Settings → Webhooks → Add this URL\n   - Twilio: Phone Number → Messaging → Webhook URL\n   - Meta: WhatsApp → Configuration → Callback URL\n\n### Supported Events\n\n**Resend (Email)**\n- email.bounced → Add to suppression (permanent for hard bounce)\n- email.complained → Add to suppression (permanent)\n- email.unsubscribed → Add to suppression (permanent)\n\n**Twilio (SMS)**\n- undelivered/failed → Add to suppression (check error code)\n- Inbound STOP/UNSUBSCRIBE/CANCEL/END/QUIT → Add to suppression + revoke consent\n\n**Meta (WhatsApp)**\n- failed status → Add to suppression (check error code)\n- Inbound STOP message → Add to suppression + revoke consent\n\n### Error Codes\n\n**Twilio Permanent Errors** (30003-30006): Invalid number, blocked, etc.\n**Meta Permanent Errors** (131047, 131026, 131051): Blocked, rate limited, etc.\n\n### Slack Notifications\nAll suppression events send alerts to #compliance-alerts channel."
+}

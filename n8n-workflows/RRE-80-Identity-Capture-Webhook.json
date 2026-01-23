@@ -1,0 +1,319 @@
+{
+  "name": "RRE-80 Identity Capture Webhook",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "identity/signal",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-identity-signal",
+      "name": "Identity Signal Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [260, 300],
+      "webhookId": "identity-signal-capture"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Validate and normalize incoming identity signal\nconst input = $input.first().json;\n\n// Required fields validation\nif (!input.merchant_id) {\n  throw new Error('merchant_id is required');\n}\n\nif (!input.signal_type) {\n  throw new Error('signal_type is required');\n}\n\nif (!input.signal_value) {\n  throw new Error('signal_value is required');\n}\n\n// Valid signal types\nconst validTypes = [\n  'cookie_set',\n  'cookie_read',\n  'email_keystroke',\n  'email_form_submit',\n  'url_param',\n  'email_click',\n  'cart_view',\n  'cross_device'\n];\n\nif (!validTypes.includes(input.signal_type)) {\n  throw new Error(`Invalid signal_type: ${input.signal_type}`);\n}\n\n// Normalize and prepare data\nconst signalData = {\n  merchant_id: input.merchant_id,\n  signal_type: input.signal_type,\n  signal_value: input.signal_value,\n  rre_cookie_id: input.rre_cookie_id || null,\n  session_id: input.session_id || null,\n  page_url: input.page_url || null,\n  page_title: input.page_title || null,\n  user_agent: input.user_agent || null,\n  fingerprint: input.fingerprint || null,\n  referrer: input.referrer || null,\n  timestamp: input.timestamp || new Date().toISOString(),\n  extra: input.extra || {}\n};\n\n// For email signals, extract domain\nif (input.signal_type === 'email_keystroke' && input.extra?.domain) {\n  signalData.email_domain = input.extra.domain;\n}\n\n// For URL params, track the param name\nif (input.signal_type === 'url_param' && input.extra?.param_name) {\n  signalData.param_name = input.extra.param_name;\n}\n\nreturn { json: signalData };"
+      },
+      "id": "code-validate-signal",
+      "name": "Validate Signal",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT capture_identity_signal(\n  $1::uuid,\n  $2::text,\n  $3::text,\n  $4::text,\n  $5::text,\n  $6::text,\n  $7::text,\n  $8::inet,\n  $9::text,\n  $10::jsonb\n) as result;",
+        "options": {
+          "queryParameters": "={{ [$json.merchant_id, $json.signal_type, $json.signal_value, $json.rre_cookie_id, $json.page_url, $json.page_title, $json.session_id, null, $json.user_agent, JSON.stringify($json.extra || {})] }}"
+        }
+      },
+      "id": "postgres-capture-signal",
+      "name": "Capture Identity Signal",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [700, 300],
+      "credentials": {
+        "postgres": {
+          "id": "supabase-db",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse the result from capture_identity_signal\nconst input = $input.first().json;\nconst result = typeof input.result === 'string' ? JSON.parse(input.result) : input.result;\n\n// Prepare response\nconst response = {\n  success: true,\n  soft_identity_id: result.soft_identity_id,\n  is_new_identity: result.is_new,\n  matched: result.match_result?.matched || false\n};\n\nif (result.match_result?.matched) {\n  response.customer_id = result.match_result.customer_id;\n  response.match_method = result.match_result.method;\n  response.match_confidence = result.match_result.confidence;\n}\n\nreturn { json: response };"
+      },
+      "id": "code-parse-result",
+      "name": "Parse Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [920, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.matched }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "if-matched",
+      "name": "Identity Matched?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1140, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Log successful identity match\nconst input = $input.first().json;\n\nconsole.log(`[RRE-80] Identity matched!`);\nconsole.log(`  Customer ID: ${input.customer_id}`);\nconsole.log(`  Method: ${input.match_method}`);\nconsole.log(`  Confidence: ${input.match_confidence}%`);\n\nreturn { json: input };"
+      },
+      "id": "code-log-match",
+      "name": "Log Match",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1360, 200]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ success: true, identity_id: $json.soft_identity_id, matched: $json.matched, customer_id: $json.customer_id || null }) }}",
+        "options": {
+          "responseCode": 200,
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Access-Control-Allow-Origin",
+                "value": "*"
+              }
+            ]
+          }
+        }
+      },
+      "id": "respond-success",
+      "name": "Respond Success",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1580, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ success: false, error: $json.message || 'Unknown error' }) }}",
+        "options": {
+          "responseCode": 400,
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Access-Control-Allow-Origin",
+                "value": "*"
+              }
+            ]
+          }
+        }
+      },
+      "id": "respond-error",
+      "name": "Respond Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [700, 500]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Check if we have an active recovery case for this customer\nSELECT \n  rc.id as case_id,\n  rc.status,\n  rc.cart_total,\n  rc.ai_score\nFROM recovery_cases rc\nWHERE rc.customer_id = $1::uuid\n  AND rc.status = 'active'\nORDER BY rc.created_at DESC\nLIMIT 1;",
+        "options": {
+          "queryParameters": "={{ [$json.customer_id] }}"
+        }
+      },
+      "id": "postgres-check-active-case",
+      "name": "Check Active Case",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1360, 400],
+      "credentials": {
+        "postgres": {
+          "id": "supabase-db",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.case_id }}",
+              "operation": "isNotEmpty"
+            }
+          ]
+        }
+      },
+      "id": "if-has-active-case",
+      "name": "Has Active Case?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1580, 400]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Log identity event to recovery feed\nINSERT INTO recovery_feed_events (\n  merchant_id,\n  case_id,\n  customer_id,\n  event_type,\n  event_data\n) VALUES (\n  (SELECT merchant_id FROM recovery_cases WHERE id = $1),\n  $1::uuid,\n  $2::uuid,\n  'identity_match',\n  $3::jsonb\n);",
+        "options": {
+          "queryParameters": "={{ [$json.case_id, $input.item(0, 0).json.customer_id, JSON.stringify({match_method: $input.item(0, 0).json.match_method, confidence: $input.item(0, 0).json.match_confidence})] }}"
+        }
+      },
+      "id": "postgres-log-feed-event",
+      "name": "Log to Feed",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1800, 300],
+      "credentials": {
+        "postgres": {
+          "id": "supabase-db",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Identity Signal Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate Signal",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Signal": {
+      "main": [
+        [
+          {
+            "node": "Capture Identity Signal",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Capture Identity Signal": {
+      "main": [
+        [
+          {
+            "node": "Parse Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Result": {
+      "main": [
+        [
+          {
+            "node": "Identity Matched?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Identity Matched?": {
+      "main": [
+        [
+          {
+            "node": "Log Match",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Success",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Match": {
+      "main": [
+        [
+          {
+            "node": "Check Active Case",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Active Case": {
+      "main": [
+        [
+          {
+            "node": "Has Active Case?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Active Case?": {
+      "main": [
+        [
+          {
+            "node": "Log to Feed",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Success",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log to Feed": {
+      "main": [
+        [
+          {
+            "node": "Respond Success",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "meta": {
+    "instanceId": "rre-instance"
+  },
+  "tags": [
+    {
+      "name": "RRE",
+      "id": "rre-tag"
+    },
+    {
+      "name": "Identity",
+      "id": "identity-tag"
+    }
+  ]
+}

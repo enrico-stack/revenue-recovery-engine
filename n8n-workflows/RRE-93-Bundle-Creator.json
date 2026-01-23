@@ -1,0 +1,528 @@
+{
+  "name": "RRE-93 Bundle Creator",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "bundles/create",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "webhook-create-bundle",
+      "name": "Create Bundle Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [260, 300],
+      "webhookId": "bundle-creator"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Validate bundle creation request\nconst input = $input.first().json;\n\nif (!input.case_id) throw new Error('case_id is required');\nif (!input.merchant_id) throw new Error('merchant_id is required');\nif (!input.recommendation_id) throw new Error('recommendation_id is required');\n\nreturn { json: input };"
+      },
+      "id": "code-validate",
+      "name": "Validate Input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Get recommendation details\nSELECT \n  ur.id,\n  ur.merchant_id,\n  ur.case_id,\n  ur.customer_id,\n  ur.original_cart_items,\n  ur.original_cart_total,\n  ur.recommendations,\n  ur.bundle_offer,\n  c.email,\n  c.first_name,\n  ms.max_discount_percent\nFROM upsell_recommendations ur\nJOIN customers c ON c.id = ur.customer_id\nLEFT JOIN merchant_settings ms ON ms.merchant_id = ur.merchant_id\nWHERE ur.id = $1::uuid\n  AND ur.merchant_id = $2::uuid;",
+        "options": {
+          "queryParameters": "={{ [$json.recommendation_id, $json.merchant_id] }}"
+        }
+      },
+      "id": "postgres-get-recommendation",
+      "name": "Get Recommendation",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [700, 300],
+      "credentials": {
+        "postgres": {
+          "id": "supabase-db",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.id }}",
+              "operation": "isNotEmpty"
+            }
+          ]
+        }
+      },
+      "id": "if-rec-found",
+      "name": "Recommendation Found?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [920, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.bundle_offer }}",
+              "operation": "isEmpty"
+            }
+          ]
+        }
+      },
+      "id": "if-no-existing-bundle",
+      "name": "No Existing Bundle?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1140, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Calculate bundle pricing\nconst data = $input.first().json;\n\nlet recommendations = data.recommendations;\nif (typeof recommendations === 'string') {\n  recommendations = JSON.parse(recommendations);\n}\n\nlet originalCart = data.original_cart_items;\nif (typeof originalCart === 'string') {\n  originalCart = JSON.parse(originalCart);\n}\n\n// Calculate bundle totals\nconst cartTotal = parseFloat(data.original_cart_total) || 0;\nconst recommendedTotal = recommendations.reduce((sum, r) => sum + parseFloat(r.price || 0), 0);\nconst combinedTotal = cartTotal + recommendedTotal;\n\n// Calculate discount (higher for bigger bundles)\nconst maxDiscount = data.max_discount_percent || 20;\nlet discountPercent = 10; // Base discount\n\nif (recommendations.length >= 2) discountPercent = 15;\nif (recommendations.length >= 3) discountPercent = 20;\nif (combinedTotal > 200) discountPercent = Math.min(discountPercent + 5, maxDiscount);\n\nconst discount = (combinedTotal * discountPercent) / 100;\nconst bundlePrice = combinedTotal - discount;\n\n// Get product IDs for the bundle\nconst bundleProductIds = recommendations.map(r => r.product_id);\n\nreturn {\n  json: {\n    merchant_id: data.merchant_id,\n    case_id: data.case_id,\n    customer_id: data.customer_id,\n    recommendation_id: data.id,\n    email: data.email,\n    first_name: data.first_name,\n    cart_total: cartTotal,\n    recommended_total: recommendedTotal,\n    combined_total: combinedTotal,\n    discount_percent: discountPercent,\n    discount_amount: discount,\n    bundle_price: bundlePrice,\n    bundle_product_ids: bundleProductIds,\n    bundle_products: recommendations,\n    bundle_name: 'Complete Your Order Bundle'\n  }\n};"
+      },
+      "id": "code-calculate-bundle",
+      "name": "Calculate Bundle Pricing",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1360, 100]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT generate_bundle_code(\n  $1::uuid,\n  $2::uuid,\n  $3::uuid,\n  $4::integer,\n  $5::uuid[],\n  48\n) as result;",
+        "options": {
+          "queryParameters": "={{ [$json.merchant_id, $json.case_id, $json.customer_id, $json.discount_percent, $json.bundle_product_ids] }}"
+        }
+      },
+      "id": "postgres-generate-code",
+      "name": "Generate Discount Code",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1580, 100],
+      "credentials": {
+        "postgres": {
+          "id": "supabase-db",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build final bundle offer\nconst bundleData = $('Calculate Bundle Pricing').first().json;\nconst codeResult = $input.first().json.result;\n\nlet result = codeResult;\nif (typeof result === 'string') {\n  result = JSON.parse(result);\n}\n\nconst bundleOffer = {\n  bundle_name: bundleData.bundle_name,\n  products: bundleData.bundle_products.map(p => ({\n    product_id: p.product_id,\n    title: p.title,\n    price: p.price,\n    image_url: p.image_url\n  })),\n  original_total: bundleData.combined_total,\n  bundle_price: bundleData.bundle_price,\n  savings: bundleData.discount_amount,\n  savings_percent: bundleData.discount_percent,\n  discount_code: result.code,\n  discount_id: result.discount_id,\n  valid_until: result.valid_until\n};\n\nreturn {\n  json: {\n    recommendation_id: bundleData.recommendation_id,\n    bundle_offer: bundleOffer\n  }\n};"
+      },
+      "id": "code-build-bundle",
+      "name": "Build Bundle Offer",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1800, 100]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE upsell_recommendations\nSET \n  bundle_offer = $2::jsonb,\n  updated_at = NOW()\nWHERE id = $1::uuid\nRETURNING id;",
+        "options": {
+          "queryParameters": "={{ [$json.recommendation_id, JSON.stringify($json.bundle_offer)] }}"
+        }
+      },
+      "id": "postgres-save-bundle",
+      "name": "Save Bundle Offer",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2020, 100],
+      "credentials": {
+        "postgres": {
+          "id": "supabase-db",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $('Validate Input').first().json.sync_to_platform }}",
+              "value2": "true"
+            }
+          ]
+        }
+      },
+      "id": "if-sync-platform",
+      "name": "Sync to Platform?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [2240, 100]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Get merchant integration details\nSELECT \n  platform,\n  store_url,\n  access_token\nFROM merchant_integrations\nWHERE merchant_id = $1::uuid\n  AND status = 'connected'\nLIMIT 1;",
+        "options": {
+          "queryParameters": "={{ [$('Validate Input').first().json.merchant_id] }}"
+        }
+      },
+      "id": "postgres-get-integration",
+      "name": "Get Integration",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2460, 0],
+      "credentials": {
+        "postgres": {
+          "id": "supabase-db",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.platform }}",
+              "value2": "shopify"
+            }
+          ]
+        }
+      },
+      "id": "if-shopify",
+      "name": "Is Shopify?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [2680, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.store_url }}/admin/api/2024-01/price_rules.json",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ price_rule: { title: $('Build Bundle Offer').first().json.bundle_offer.discount_code, target_type: 'line_item', target_selection: 'entitled', allocation_method: 'across', value_type: 'percentage', value: '-' + $('Build Bundle Offer').first().json.bundle_offer.savings_percent, customer_selection: 'all', starts_at: new Date().toISOString(), ends_at: $('Build Bundle Offer').first().json.bundle_offer.valid_until, usage_limit: 1, once_per_customer: true } }) }}",
+        "options": {},
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Shopify-Access-Token",
+              "value": "={{ $json.access_token }}"
+            }
+          ]
+        }
+      },
+      "id": "http-shopify-discount",
+      "name": "Create Shopify Discount",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2900, -100]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Mark as synced\nconst bundleOffer = $('Build Bundle Offer').first().json.bundle_offer;\nconst shopifyResponse = $input.first().json;\n\nreturn {\n  json: {\n    success: true,\n    bundle_offer: bundleOffer,\n    synced_to_platform: true,\n    external_id: shopifyResponse.price_rule?.id\n  }\n};"
+      },
+      "id": "code-synced-response",
+      "name": "Synced Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3120, -100]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Return bundle without platform sync\nconst bundleOffer = $('Build Bundle Offer').first().json.bundle_offer;\n\nreturn {\n  json: {\n    success: true,\n    bundle_offer: bundleOffer,\n    synced_to_platform: false,\n    message: 'Bundle created (not synced to platform)'\n  }\n};"
+      },
+      "id": "code-no-sync-response",
+      "name": "No Sync Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2460, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Return existing bundle\nconst data = $('Get Recommendation').first().json;\n\nlet bundleOffer = data.bundle_offer;\nif (typeof bundleOffer === 'string') {\n  bundleOffer = JSON.parse(bundleOffer);\n}\n\nreturn {\n  json: {\n    success: true,\n    bundle_offer: bundleOffer,\n    message: 'Existing bundle returned'\n  }\n};"
+      },
+      "id": "code-existing-bundle",
+      "name": "Return Existing Bundle",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1360, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "return {\n  json: {\n    success: false,\n    error: 'Recommendation not found'\n  }\n};"
+      },
+      "id": "code-not-found",
+      "name": "Not Found Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1140, 500]
+    },
+    {
+      "parameters": {
+        "jsCode": "// WooCommerce discount creation placeholder\nconst bundleOffer = $('Build Bundle Offer').first().json.bundle_offer;\n\n// WooCommerce requires different API format\nconsole.log('[RRE-93] WooCommerce sync not implemented yet');\n\nreturn {\n  json: {\n    success: true,\n    bundle_offer: bundleOffer,\n    synced_to_platform: false,\n    message: 'Bundle created (WooCommerce sync pending)'\n  }\n};"
+      },
+      "id": "code-woo-placeholder",
+      "name": "WooCommerce Placeholder",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2900, 100]
+    },
+    {
+      "parameters": {
+        "httpMethod": "GET",
+        "path": "bundles/preview/:recommendationId",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "webhook-preview-bundle",
+      "name": "Preview Bundle Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [260, 600],
+      "webhookId": "bundle-preview"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT \n  ur.id,\n  ur.recommendations,\n  ur.original_cart_items,\n  ur.original_cart_total,\n  ur.bundle_offer,\n  ms.max_discount_percent\nFROM upsell_recommendations ur\nLEFT JOIN merchant_settings ms ON ms.merchant_id = ur.merchant_id\nWHERE ur.id = $1::uuid;",
+        "options": {
+          "queryParameters": "={{ [$request.params.recommendationId] }}"
+        }
+      },
+      "id": "postgres-preview-get",
+      "name": "Get Preview Data",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [480, 600],
+      "credentials": {
+        "postgres": {
+          "id": "supabase-db",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Generate bundle preview without saving\nconst data = $input.first().json;\n\nif (!data.id) {\n  return { json: { success: false, error: 'Recommendation not found' } };\n}\n\n// If bundle already exists, return it\nif (data.bundle_offer) {\n  let bundleOffer = data.bundle_offer;\n  if (typeof bundleOffer === 'string') {\n    bundleOffer = JSON.parse(bundleOffer);\n  }\n  return { json: { success: true, bundle_offer: bundleOffer, is_preview: false } };\n}\n\n// Generate preview\nlet recommendations = data.recommendations;\nif (typeof recommendations === 'string') {\n  recommendations = JSON.parse(recommendations);\n}\n\nconst cartTotal = parseFloat(data.original_cart_total) || 0;\nconst recommendedTotal = recommendations.reduce((sum, r) => sum + parseFloat(r.price || 0), 0);\nconst combinedTotal = cartTotal + recommendedTotal;\n\nconst maxDiscount = data.max_discount_percent || 20;\nlet discountPercent = 10;\nif (recommendations.length >= 2) discountPercent = 15;\nif (recommendations.length >= 3) discountPercent = 20;\n\nconst bundlePreview = {\n  bundle_name: 'Complete Your Order Bundle',\n  products: recommendations.map(p => ({\n    title: p.title,\n    price: p.price,\n    image_url: p.image_url\n  })),\n  original_total: combinedTotal,\n  bundle_price: combinedTotal - (combinedTotal * discountPercent / 100),\n  savings: combinedTotal * discountPercent / 100,\n  savings_percent: discountPercent,\n  discount_code: '[Will be generated]',\n  valid_hours: 48\n};\n\nreturn {\n  json: {\n    success: true,\n    bundle_offer: bundlePreview,\n    is_preview: true\n  }\n};"
+      },
+      "id": "code-preview",
+      "name": "Generate Preview",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [700, 600]
+    }
+  ],
+  "connections": {
+    "Create Bundle Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate Input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Input": {
+      "main": [
+        [
+          {
+            "node": "Get Recommendation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Recommendation": {
+      "main": [
+        [
+          {
+            "node": "Recommendation Found?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Recommendation Found?": {
+      "main": [
+        [
+          {
+            "node": "No Existing Bundle?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Not Found Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "No Existing Bundle?": {
+      "main": [
+        [
+          {
+            "node": "Calculate Bundle Pricing",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return Existing Bundle",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Calculate Bundle Pricing": {
+      "main": [
+        [
+          {
+            "node": "Generate Discount Code",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generate Discount Code": {
+      "main": [
+        [
+          {
+            "node": "Build Bundle Offer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Bundle Offer": {
+      "main": [
+        [
+          {
+            "node": "Save Bundle Offer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save Bundle Offer": {
+      "main": [
+        [
+          {
+            "node": "Sync to Platform?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sync to Platform?": {
+      "main": [
+        [
+          {
+            "node": "Get Integration",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "No Sync Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Integration": {
+      "main": [
+        [
+          {
+            "node": "Is Shopify?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Shopify?": {
+      "main": [
+        [
+          {
+            "node": "Create Shopify Discount",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "WooCommerce Placeholder",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Shopify Discount": {
+      "main": [
+        [
+          {
+            "node": "Synced Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Preview Bundle Webhook": {
+      "main": [
+        [
+          {
+            "node": "Get Preview Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Preview Data": {
+      "main": [
+        [
+          {
+            "node": "Generate Preview",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "meta": {
+    "instanceId": "rre-instance"
+  },
+  "tags": [
+    {
+      "name": "RRE",
+      "id": "rre-tag"
+    },
+    {
+      "name": "Merchandising",
+      "id": "merchandising-tag"
+    }
+  ]
+}

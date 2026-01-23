@@ -1,0 +1,376 @@
+{
+  "name": "RRE-73-Recovery-Feed-Generator",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "recovery-feed",
+        "authentication": "headerAuth",
+        "options": {
+          "responseMode": "responseNode"
+        }
+      },
+      "id": "webhook-trigger",
+      "name": "Recovery Feed Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [260, 300],
+      "webhookId": "recovery-feed"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Validate recovery feed request\nconst input = $input.first().json;\nconst body = input.body || {};\n\n// Action validation\nconst action = body.action || 'log';\nif (!['log', 'list', 'mark_read', 'clear'].includes(action)) {\n  throw new Error('Invalid action. Must be: log, list, mark_read, or clear');\n}\n\n// Merchant ID validation\nconst merchant_id = body.merchant_id;\nif (!merchant_id) {\n  throw new Error('merchant_id is required');\n}\n\nconst uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;\nif (!uuidRegex.test(merchant_id)) {\n  throw new Error('Invalid merchant_id format');\n}\n\n// Log action validation\nif (action === 'log') {\n  const validEventTypes = [\n    'cart_detected', 'case_created', 'message_sent', 'message_opened',\n    'link_clicked', 'cart_recovered', 'cart_lost', 'unsubscribed',\n    'discount_applied', 'discount_created', 'setting_changed',\n    'template_updated', 'rule_triggered', 'compliance_blocked'\n  ];\n  \n  if (!body.event_type || !validEventTypes.includes(body.event_type)) {\n    throw new Error(`Invalid event_type. Must be one of: ${validEventTypes.join(', ')}`);\n  }\n  \n  if (!body.title) {\n    throw new Error('title is required for log action');\n  }\n}\n\n// Mark read validation\nif (action === 'mark_read' && !body.event_ids && !body.mark_all) {\n  throw new Error('event_ids array or mark_all=true is required for mark_read action');\n}\n\nreturn {\n  action,\n  merchant_id,\n  // For log\n  event_type: body.event_type || null,\n  importance: body.importance || 'normal',\n  case_id: body.case_id || null,\n  customer_id: body.customer_id || null,\n  customer_email: body.customer_email || null,\n  customer_name: body.customer_name || null,\n  title: body.title || null,\n  description: body.description || null,\n  cart_value: body.cart_value || null,\n  discount_value: body.discount_value || null,\n  channel: body.channel || null,\n  metadata: body.metadata || {},\n  // For list\n  limit: body.limit || 50,\n  offset: body.offset || 0,\n  event_filter: body.event_filter || null,\n  unread_only: body.unread_only || false,\n  // For mark_read\n  event_ids: body.event_ids || [],\n  mark_all: body.mark_all || false\n};"
+      },
+      "id": "validate-request",
+      "name": "Validate Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "action-log",
+              "leftValue": "={{ $json.action }}",
+              "rightValue": "log",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "route-action",
+      "name": "Route by Action",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3,
+      "position": [700, 300],
+      "outputs": ["Log", "List", "Mark Read", "Clear"]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT public.log_recovery_event(\n  '{{ $json.merchant_id }}'::UUID,\n  '{{ $json.event_type }}',\n  '{{ $json.title.replace(/'/g, \"''\") }}',\n  {{ $json.description ? \"'\" + $json.description.replace(/'/g, \"''\") + \"'\" : 'NULL' }},\n  '{{ $json.importance }}',\n  {{ $json.case_id ? \"'\" + $json.case_id + \"'::UUID\" : 'NULL' }},\n  {{ $json.customer_id ? \"'\" + $json.customer_id + \"'::UUID\" : 'NULL' }},\n  {{ $json.customer_email ? \"'\" + $json.customer_email + \"'\" : 'NULL' }},\n  {{ $json.customer_name ? \"'\" + $json.customer_name.replace(/'/g, \"''\") + \"'\" : 'NULL' }},\n  {{ $json.cart_value || 'NULL' }},\n  {{ $json.discount_value || 'NULL' }},\n  {{ $json.channel ? \"'\" + $json.channel + \"'\" : 'NULL' }},\n  '{{ JSON.stringify($json.metadata).replace(/'/g, \"''\") }}'::JSONB\n) as event_id",
+        "options": {}
+      },
+      "id": "log-event",
+      "name": "Log Event",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [920, 100],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM public.v_recovery_feed\nWHERE merchant_id = '{{ $('Validate Request').item.json.merchant_id }}'::UUID\n{{ $('Validate Request').item.json.event_filter ? \"AND event_type = '\" + $('Validate Request').item.json.event_filter + \"'\" : '' }}\n{{ $('Validate Request').item.json.unread_only ? 'AND is_read = FALSE' : '' }}\nORDER BY created_at DESC\nLIMIT {{ $('Validate Request').item.json.limit }}\nOFFSET {{ $('Validate Request').item.json.offset }}",
+        "options": {}
+      },
+      "id": "list-events",
+      "name": "List Events",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [920, 200],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "{{ $('Validate Request').item.json.mark_all ? \n  \"UPDATE public.recovery_feed_events SET is_read = TRUE, read_at = NOW() WHERE merchant_id = '\" + $('Validate Request').item.json.merchant_id + \"'::UUID AND is_read = FALSE RETURNING id\" :\n  \"UPDATE public.recovery_feed_events SET is_read = TRUE, read_at = NOW() WHERE id = ANY(ARRAY[\" + $('Validate Request').item.json.event_ids.map(id => \"'\" + id + \"'::UUID\").join(',') + \"]) AND merchant_id = '\" + $('Validate Request').item.json.merchant_id + \"'::UUID RETURNING id\"\n}}",
+        "options": {}
+      },
+      "id": "mark-read",
+      "name": "Mark Read",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [920, 300],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "DELETE FROM public.recovery_feed_events\nWHERE merchant_id = '{{ $('Validate Request').item.json.merchant_id }}'::UUID\n  AND created_at < NOW() - INTERVAL '30 days'\nRETURNING id",
+        "options": {}
+      },
+      "id": "clear-old-events",
+      "name": "Clear Old Events",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [920, 400],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"success\": true,\n  \"event_id\": \"{{ $json.event_id }}\",\n  \"message\": \"Event logged successfully\"\n}",
+        "options": {}
+      },
+      "id": "respond-log",
+      "name": "Respond Log",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1140, 100]
+    },
+    {
+      "parameters": {
+        "jsCode": "const events = $input.all().map(item => item.json);\nconst request = $('Validate Request').item.json;\n\n// Get unread count\nconst unreadCount = events.filter(e => !e.is_read).length;\n\nreturn {\n  success: true,\n  total: events.length,\n  unread: unreadCount,\n  offset: request.offset,\n  limit: request.limit,\n  events: events\n};"
+      },
+      "id": "format-list-response",
+      "name": "Format List Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1140, 200]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "respond-list",
+      "name": "Respond List",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1360, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "const marked = $input.all().length;\n\nreturn {\n  success: true,\n  marked_count: marked,\n  message: `Marked ${marked} event(s) as read`\n};"
+      },
+      "id": "format-mark-read-response",
+      "name": "Format Mark Read Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1140, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "respond-mark-read",
+      "name": "Respond Mark Read",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1360, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const deleted = $input.all().length;\n\nreturn {\n  success: true,\n  deleted_count: deleted,\n  message: `Cleared ${deleted} old event(s) (>30 days)`\n};"
+      },
+      "id": "format-clear-response",
+      "name": "Format Clear Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1140, 400]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "respond-clear",
+      "name": "Respond Clear",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1360, 400]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"success\": false,\n  \"error\": \"{{ $json.message || 'Unknown error' }}\"\n}",
+        "options": {
+          "responseCode": 400
+        }
+      },
+      "id": "respond-error",
+      "name": "Respond Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [700, 600]
+    }
+  ],
+  "connections": {
+    "Recovery Feed Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Request": {
+      "main": [
+        [
+          {
+            "node": "Route by Action",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route by Action": {
+      "main": [
+        [
+          {
+            "node": "Log Event",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "List Events",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Mark Read",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Clear Old Events",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Event": {
+      "main": [
+        [
+          {
+            "node": "Respond Log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "List Events": {
+      "main": [
+        [
+          {
+            "node": "Format List Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format List Response": {
+      "main": [
+        [
+          {
+            "node": "Respond List",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark Read": {
+      "main": [
+        [
+          {
+            "node": "Format Mark Read Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Mark Read Response": {
+      "main": [
+        [
+          {
+            "node": "Respond Mark Read",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clear Old Events": {
+      "main": [
+        [
+          {
+            "node": "Format Clear Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Clear Response": {
+      "main": [
+        [
+          {
+            "node": "Respond Clear",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "Revenue Recovery Engine"
+    },
+    {
+      "name": "Phase 1"
+    },
+    {
+      "name": "Merchant Control"
+    }
+  ],
+  "triggerCount": 0,
+  "pinData": {},
+  "notes": "## Recovery Feed Generator Workflow\n\n### Purpose\nReal-time activity feed for merchant dashboard. Logs and retrieves recovery events.\n\n### Setup Instructions\n1. Replace SUPABASE_CREDENTIALS_ID with your Supabase PostgreSQL credential ID\n2. Configure webhook authentication (headerAuth)\n\n### Actions\n\n**Log Event** - Add event to feed\n```json\n{\n  \"action\": \"log\",\n  \"merchant_id\": \"uuid\",\n  \"event_type\": \"cart_recovered\",\n  \"importance\": \"high\",\n  \"title\": \"Cart Recovered!\",\n  \"description\": \"Customer completed purchase after email #2\",\n  \"customer_email\": \"customer@example.com\",\n  \"customer_name\": \"John Doe\",\n  \"cart_value\": 156.50,\n  \"discount_value\": 15.65,\n  \"channel\": \"email\",\n  \"case_id\": \"uuid\",\n  \"metadata\": {\"touch_number\": 2}\n}\n```\n\n**List Events** - Get feed events\n```json\n{\n  \"action\": \"list\",\n  \"merchant_id\": \"uuid\",\n  \"limit\": 50,\n  \"offset\": 0,\n  \"event_filter\": \"cart_recovered\",\n  \"unread_only\": true\n}\n```\n\n**Mark Read** - Mark events as read\n```json\n{\n  \"action\": \"mark_read\",\n  \"merchant_id\": \"uuid\",\n  \"event_ids\": [\"uuid1\", \"uuid2\"]\n}\n```\nor\n```json\n{\n  \"action\": \"mark_read\",\n  \"merchant_id\": \"uuid\",\n  \"mark_all\": true\n}\n```\n\n**Clear Old** - Remove events older than 30 days\n```json\n{\n  \"action\": \"clear\",\n  \"merchant_id\": \"uuid\"\n}\n```\n\n### Event Types\n- cart_detected, case_created\n- message_sent, message_opened, link_clicked\n- cart_recovered, cart_lost\n- unsubscribed, compliance_blocked\n- discount_applied, discount_created\n- setting_changed, template_updated, rule_triggered\n\n### Importance Levels\n- low, normal, high, critical"
+}

@@ -1,0 +1,409 @@
+{
+  "name": "RRE-82 Email Link Tracker",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "email/prepare-links",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "webhook-prepare-links",
+      "name": "Prepare Links Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [260, 300],
+      "webhookId": "email-link-tracker"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Input: email HTML content with links\n// Output: same content with tracked links (rre_id appended)\n\nconst input = $input.first().json;\n\nif (!input.merchant_id || !input.customer_id || !input.html_content) {\n  throw new Error('merchant_id, customer_id, and html_content are required');\n}\n\nconst merchantId = input.merchant_id;\nconst customerId = input.customer_id;\nconst caseId = input.case_id || null;\nconst touchpoint = input.touchpoint || 1;\nconst template = input.template_name || 'unknown';\nlet html = input.html_content;\n\n// Generate unique link IDs and track them\nconst trackedLinks = [];\n\n// Find all href links in the HTML\nconst linkRegex = /href=[\"']([^\"']+)[\"']/gi;\nlet match;\n\nwhile ((match = linkRegex.exec(html)) !== null) {\n  const originalUrl = match[1];\n  \n  // Skip mailto:, tel:, and anchor links\n  if (originalUrl.startsWith('mailto:') || \n      originalUrl.startsWith('tel:') || \n      originalUrl.startsWith('#') ||\n      originalUrl.startsWith('javascript:')) {\n    continue;\n  }\n  \n  // Skip unsubscribe links (don't track those)\n  if (originalUrl.toLowerCase().includes('unsubscribe')) {\n    continue;\n  }\n  \n  // Generate unique tracking ID\n  const rreId = 'rre_' + Date.now().toString(36) + Math.random().toString(36).substr(2, 9);\n  \n  // Build tracked URL\n  let trackedUrl = originalUrl;\n  if (trackedUrl.includes('?')) {\n    trackedUrl += '&rre_id=' + rreId;\n  } else {\n    trackedUrl += '?rre_id=' + rreId;\n  }\n  \n  // Store for database insertion\n  trackedLinks.push({\n    rre_link_id: rreId,\n    original_url: originalUrl,\n    tracked_url: trackedUrl,\n    merchant_id: merchantId,\n    customer_id: customerId,\n    case_id: caseId,\n    email_template: template,\n    touchpoint_number: touchpoint\n  });\n}\n\n// Replace links in HTML\nlet trackedHtml = html;\nfor (const link of trackedLinks) {\n  // Use exact string replacement to avoid regex issues\n  trackedHtml = trackedHtml.split(link.original_url).join(link.tracked_url);\n}\n\nreturn {\n  json: {\n    tracked_html: trackedHtml,\n    links_tracked: trackedLinks.length,\n    tracked_links: trackedLinks\n  }\n};"
+      },
+      "id": "code-process-links",
+      "name": "Process Links",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "number": [
+            {
+              "value1": "={{ $json.links_tracked }}",
+              "operation": "larger",
+              "value2": 0
+            }
+          ]
+        }
+      },
+      "id": "if-has-links",
+      "name": "Has Links?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [700, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Convert tracked links to individual items for insertion\nconst links = $input.first().json.tracked_links;\nreturn links.map(link => ({ json: link }));"
+      },
+      "id": "code-split-links",
+      "name": "Split Links",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [920, 200]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO email_link_tracking (\n  merchant_id,\n  customer_id,\n  case_id,\n  rre_link_id,\n  original_url,\n  tracked_url,\n  email_template,\n  touchpoint_number,\n  email_sent_at\n) VALUES (\n  $1::uuid,\n  $2::uuid,\n  $3::uuid,\n  $4,\n  $5,\n  $6,\n  $7,\n  $8,\n  NOW()\n)\nON CONFLICT (rre_link_id) DO NOTHING;",
+        "options": {
+          "queryParameters": "={{ [$json.merchant_id, $json.customer_id, $json.case_id, $json.rre_link_id, $json.original_url, $json.tracked_url, $json.email_template, $json.touchpoint_number] }}"
+        }
+      },
+      "id": "postgres-insert-tracking",
+      "name": "Insert Tracking",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1140, 200],
+      "credentials": {
+        "postgres": {
+          "id": "supabase-db",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Return the tracked HTML content\nconst firstInput = $input.first().json;\n\n// Get the original processed result from earlier\n// We need to traverse back to get the tracked_html\nconst processedResult = $('Process Links').first().json;\n\nreturn {\n  json: {\n    success: true,\n    html_content: processedResult.tracked_html,\n    links_tracked: processedResult.links_tracked\n  }\n};"
+      },
+      "id": "code-prepare-response",
+      "name": "Prepare Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1360, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// No links to track, return original HTML\nreturn {\n  json: {\n    success: true,\n    html_content: $('Process Links').first().json.tracked_html,\n    links_tracked: 0\n  }\n};"
+      },
+      "id": "code-no-links-response",
+      "name": "No Links Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [920, 400]
+    },
+    {
+      "parameters": {
+        "httpMethod": "GET",
+        "path": "track/click/:rreId",
+        "responseMode": "redirect",
+        "options": {}
+      },
+      "id": "webhook-track-click",
+      "name": "Track Click Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [260, 600],
+      "webhookId": "track-email-click"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Record click and get redirect URL\nUPDATE email_link_tracking\nSET \n  clicked = TRUE,\n  clicked_at = NOW(),\n  click_ip = $2::inet,\n  click_user_agent = $3\nWHERE rre_link_id = $1\nRETURNING original_url, customer_id, merchant_id;",
+        "options": {
+          "queryParameters": "={{ [$request.params.rreId, $request.headers['x-forwarded-for'] || null, $request.headers['user-agent']] }}"
+        }
+      },
+      "id": "postgres-record-click",
+      "name": "Record Click",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [480, 600],
+      "credentials": {
+        "postgres": {
+          "id": "supabase-db",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.original_url }}",
+              "operation": "isNotEmpty"
+            }
+          ]
+        }
+      },
+      "id": "if-found-link",
+      "name": "Link Found?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [700, 600]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Create identity signal from email click\nSELECT capture_identity_signal(\n  $1::uuid,\n  'email_click',\n  $2,\n  NULL,\n  $3,\n  NULL,\n  NULL,\n  $4::inet,\n  $5,\n  jsonb_build_object('rre_link_id', $2)\n) as result;",
+        "options": {
+          "queryParameters": "={{ [$json.merchant_id, $request.params.rreId, $json.original_url, $request.headers['x-forwarded-for'] || null, $request.headers['user-agent']] }}"
+        }
+      },
+      "id": "postgres-capture-click-signal",
+      "name": "Capture Click Signal",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [920, 500],
+      "credentials": {
+        "postgres": {
+          "id": "supabase-db",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "url": "={{ $('Record Click').first().json.original_url }}",
+        "options": {}
+      },
+      "id": "redirect-to-original",
+      "name": "Redirect to Original",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1140, 500]
+    },
+    {
+      "parameters": {
+        "respondWith": "redirect",
+        "redirectURL": "https://example.com",
+        "options": {}
+      },
+      "id": "redirect-fallback",
+      "name": "Redirect Fallback",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [920, 700]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "email/open-pixel/:trackingId",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-open-pixel",
+      "name": "Open Pixel Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [260, 900],
+      "webhookId": "email-open-pixel"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Record email open (tracking pixel hit)\nUPDATE touchpoint_log\nSET \n  delivery_status = 'opened',\n  opened_at = COALESCE(opened_at, NOW()),\n  metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(\n    'open_ip', $2,\n    'open_user_agent', $3\n  )\nWHERE id = $1::uuid;",
+        "options": {
+          "queryParameters": "={{ [$request.params.trackingId, $request.headers['x-forwarded-for'] || null, $request.headers['user-agent']] }}"
+        }
+      },
+      "id": "postgres-record-open",
+      "name": "Record Open",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [480, 900],
+      "credentials": {
+        "postgres": {
+          "id": "supabase-db",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "binary",
+        "responseBinary": true,
+        "options": {
+          "responseCode": 200,
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "image/gif"
+              },
+              {
+                "name": "Cache-Control",
+                "value": "no-cache, no-store, must-revalidate"
+              }
+            ]
+          }
+        }
+      },
+      "id": "respond-pixel",
+      "name": "Return Pixel",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [700, 900]
+    }
+  ],
+  "connections": {
+    "Prepare Links Webhook": {
+      "main": [
+        [
+          {
+            "node": "Process Links",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Process Links": {
+      "main": [
+        [
+          {
+            "node": "Has Links?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Links?": {
+      "main": [
+        [
+          {
+            "node": "Split Links",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "No Links Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split Links": {
+      "main": [
+        [
+          {
+            "node": "Insert Tracking",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Insert Tracking": {
+      "main": [
+        [
+          {
+            "node": "Prepare Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Track Click Webhook": {
+      "main": [
+        [
+          {
+            "node": "Record Click",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record Click": {
+      "main": [
+        [
+          {
+            "node": "Link Found?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Link Found?": {
+      "main": [
+        [
+          {
+            "node": "Capture Click Signal",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Redirect Fallback",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Capture Click Signal": {
+      "main": [
+        [
+          {
+            "node": "Redirect to Original",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Open Pixel Webhook": {
+      "main": [
+        [
+          {
+            "node": "Record Open",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record Open": {
+      "main": [
+        [
+          {
+            "node": "Return Pixel",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "meta": {
+    "instanceId": "rre-instance"
+  },
+  "tags": [
+    {
+      "name": "RRE",
+      "id": "rre-tag"
+    },
+    {
+      "name": "Identity",
+      "id": "identity-tag"
+    },
+    {
+      "name": "Email",
+      "id": "email-tag"
+    }
+  ]
+}

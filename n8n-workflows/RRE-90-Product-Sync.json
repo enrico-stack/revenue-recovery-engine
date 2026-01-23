@@ -1,0 +1,514 @@
+{
+  "name": "RRE-90 Product Sync",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hour": 3
+            }
+          ]
+        }
+      },
+      "id": "schedule-nightly",
+      "name": "Nightly at 3 AM",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [260, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Get all active merchants with Shopify/WooCommerce integration\nSELECT \n  m.id as merchant_id,\n  m.name,\n  mi.platform,\n  mi.api_key,\n  mi.api_secret,\n  mi.store_url,\n  mi.access_token\nFROM merchants m\nJOIN merchant_integrations mi ON mi.merchant_id = m.id\nWHERE m.status = 'active'\n  AND mi.platform IN ('shopify', 'woocommerce')\n  AND mi.status = 'connected';",
+        "options": {}
+      },
+      "id": "postgres-get-merchants",
+      "name": "Get Merchants",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [480, 300],
+      "credentials": {
+        "postgres": {
+          "id": "supabase-db",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "number": [
+            {
+              "value1": "={{ $json.length || 0 }}",
+              "operation": "largerEqual",
+              "value2": 1
+            }
+          ]
+        }
+      },
+      "id": "if-has-merchants",
+      "name": "Has Merchants?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [700, 300]
+    },
+    {
+      "parameters": {
+        "options": {}
+      },
+      "id": "split-merchants",
+      "name": "Split Merchants",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [920, 200]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.platform }}",
+              "value2": "shopify"
+            }
+          ]
+        }
+      },
+      "id": "switch-platform",
+      "name": "Platform?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1140, 200]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $json.store_url }}/admin/api/2024-01/products.json",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "json"
+            }
+          }
+        },
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Shopify-Access-Token",
+              "value": "={{ $json.access_token }}"
+            }
+          ]
+        }
+      },
+      "id": "http-shopify-products",
+      "name": "Fetch Shopify Products",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1360, 100]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $json.store_url }}/wp-json/wc/v3/products",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "id": "http-woo-products",
+      "name": "Fetch WooCommerce Products",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1360, 300],
+      "credentials": {
+        "httpBasicAuth": {
+          "id": "woo-auth",
+          "name": "WooCommerce API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Transform Shopify products to RRE format\nconst merchantId = $('Split Merchants').first().json.merchant_id;\nconst products = $input.first().json.products || [];\n\nconst transformed = products.map(p => {\n  const variant = p.variants?.[0] || {};\n  \n  return {\n    json: {\n      merchant_id: merchantId,\n      source: 'shopify',\n      product_data: {\n        external_id: p.id.toString(),\n        sku: variant.sku || null,\n        barcode: variant.barcode || null,\n        title: p.title,\n        description: p.body_html?.replace(/<[^>]*>/g, '') || '',\n        product_type: p.product_type || null,\n        vendor: p.vendor || null,\n        tags: p.tags ? p.tags.split(', ') : [],\n        price: parseFloat(variant.price) || 0,\n        compare_at_price: variant.compare_at_price ? parseFloat(variant.compare_at_price) : null,\n        currency: 'EUR',\n        inventory_quantity: variant.inventory_quantity || 0,\n        inventory_policy: variant.inventory_policy || 'deny',\n        image_url: p.image?.src || null,\n        image_urls: p.images?.map(i => i.src) || [],\n        collections: [],\n        status: p.status === 'active' ? 'active' : 'archived',\n        published_at: p.published_at\n      }\n    }\n  };\n});\n\nconsole.log(`[RRE-90] Transformed ${transformed.length} Shopify products`);\nreturn transformed;"
+      },
+      "id": "code-transform-shopify",
+      "name": "Transform Shopify",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1580, 100]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Transform WooCommerce products to RRE format\nconst merchantId = $('Split Merchants').first().json.merchant_id;\nconst products = $input.first().json || [];\n\nconst transformed = products.map(p => {\n  return {\n    json: {\n      merchant_id: merchantId,\n      source: 'woocommerce',\n      product_data: {\n        external_id: p.id.toString(),\n        sku: p.sku || null,\n        barcode: null,\n        title: p.name,\n        description: p.description?.replace(/<[^>]*>/g, '') || '',\n        product_type: p.categories?.[0]?.name || null,\n        vendor: null,\n        tags: p.tags?.map(t => t.name) || [],\n        price: parseFloat(p.price) || 0,\n        compare_at_price: p.regular_price !== p.price ? parseFloat(p.regular_price) : null,\n        currency: 'EUR',\n        inventory_quantity: p.stock_quantity || 0,\n        inventory_policy: p.backorders === 'no' ? 'deny' : 'continue',\n        image_url: p.images?.[0]?.src || null,\n        image_urls: p.images?.map(i => i.src) || [],\n        collections: p.categories?.map(c => c.name) || [],\n        category_path: p.categories?.map(c => c.name).join(' > ') || null,\n        status: p.status === 'publish' ? 'active' : 'archived',\n        published_at: p.date_created\n      }\n    }\n  };\n});\n\nconsole.log(`[RRE-90] Transformed ${transformed.length} WooCommerce products`);\nreturn transformed;"
+      },
+      "id": "code-transform-woo",
+      "name": "Transform WooCommerce",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1580, 300]
+    },
+    {
+      "parameters": {},
+      "id": "merge-products",
+      "name": "Merge Products",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [1800, 200]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT sync_product_from_external(\n  $1::uuid,\n  $2::varchar,\n  $3::jsonb\n) as result;",
+        "options": {
+          "queryParameters": "={{ [$json.merchant_id, $json.source, JSON.stringify($json.product_data)] }}"
+        }
+      },
+      "id": "postgres-upsert-product",
+      "name": "Upsert Product",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2020, 200],
+      "credentials": {
+        "postgres": {
+          "id": "supabase-db",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Summarize sync results\nconst items = $input.all();\n\nconst summary = {\n  total: items.length,\n  created: 0,\n  updated: 0,\n  unchanged: 0,\n  errors: 0\n};\n\nitems.forEach(item => {\n  const result = typeof item.json.result === 'string' \n    ? JSON.parse(item.json.result) \n    : item.json.result;\n  \n  if (result?.success) {\n    summary[result.action] = (summary[result.action] || 0) + 1;\n  } else {\n    summary.errors++;\n  }\n});\n\nconsole.log('[RRE-90] Sync complete:');\nconsole.log(`  Total: ${summary.total}`);\nconsole.log(`  Created: ${summary.created}`);\nconsole.log(`  Updated: ${summary.updated}`);\nconsole.log(`  Unchanged: ${summary.unchanged}`);\nconsole.log(`  Errors: ${summary.errors}`);\n\nreturn { json: summary };"
+      },
+      "id": "code-summarize",
+      "name": "Summarize Sync",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2240, 200]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "number": [
+            {
+              "value1": "={{ $json.created + $json.updated }}",
+              "operation": "larger",
+              "value2": 0
+            }
+          ]
+        }
+      },
+      "id": "if-has-changes",
+      "name": "Has Changes?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [2460, 200]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.N8N_WEBHOOK_URL }}/webhook/rre/embeddings/generate",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "merchant_id",
+              "value": "={{ $('Split Merchants').first().json.merchant_id }}"
+            },
+            {
+              "name": "trigger",
+              "value": "product_sync"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "http-trigger-embeddings",
+      "name": "Trigger Embedding Generation",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2680, 100]
+    },
+    {
+      "parameters": {},
+      "id": "noop-no-changes",
+      "name": "No Changes",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [2680, 300]
+    },
+    {
+      "parameters": {},
+      "id": "noop-no-merchants",
+      "name": "No Merchants",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [920, 400]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "products/sync",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-manual-sync",
+      "name": "Manual Sync Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [260, 600],
+      "webhookId": "product-sync-manual"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT \n  m.id as merchant_id,\n  m.name,\n  mi.platform,\n  mi.api_key,\n  mi.api_secret,\n  mi.store_url,\n  mi.access_token\nFROM merchants m\nJOIN merchant_integrations mi ON mi.merchant_id = m.id\nWHERE m.id = $1::uuid\n  AND mi.platform IN ('shopify', 'woocommerce')\n  AND mi.status = 'connected';",
+        "options": {
+          "queryParameters": "={{ [$json.merchant_id] }}"
+        }
+      },
+      "id": "postgres-get-single-merchant",
+      "name": "Get Merchant",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [480, 600],
+      "credentials": {
+        "postgres": {
+          "id": "supabase-db",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ success: true, message: 'Product sync initiated' }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "respond-sync-started",
+      "name": "Respond Sync Started",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [700, 600]
+    }
+  ],
+  "connections": {
+    "Nightly at 3 AM": {
+      "main": [
+        [
+          {
+            "node": "Get Merchants",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Merchants": {
+      "main": [
+        [
+          {
+            "node": "Has Merchants?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Merchants?": {
+      "main": [
+        [
+          {
+            "node": "Split Merchants",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "No Merchants",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split Merchants": {
+      "main": [
+        [
+          {
+            "node": "Platform?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Platform?": {
+      "main": [
+        [
+          {
+            "node": "Fetch Shopify Products",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Fetch WooCommerce Products",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Shopify Products": {
+      "main": [
+        [
+          {
+            "node": "Transform Shopify",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch WooCommerce Products": {
+      "main": [
+        [
+          {
+            "node": "Transform WooCommerce",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Transform Shopify": {
+      "main": [
+        [
+          {
+            "node": "Merge Products",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Transform WooCommerce": {
+      "main": [
+        [
+          {
+            "node": "Merge Products",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge Products": {
+      "main": [
+        [
+          {
+            "node": "Upsert Product",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upsert Product": {
+      "main": [
+        [
+          {
+            "node": "Summarize Sync",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Summarize Sync": {
+      "main": [
+        [
+          {
+            "node": "Has Changes?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Changes?": {
+      "main": [
+        [
+          {
+            "node": "Trigger Embedding Generation",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "No Changes",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual Sync Webhook": {
+      "main": [
+        [
+          {
+            "node": "Get Merchant",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Merchant": {
+      "main": [
+        [
+          {
+            "node": "Respond Sync Started",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Platform?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "meta": {
+    "instanceId": "rre-instance"
+  },
+  "tags": [
+    {
+      "name": "RRE",
+      "id": "rre-tag"
+    },
+    {
+      "name": "Merchandising",
+      "id": "merchandising-tag"
+    }
+  ]
+}

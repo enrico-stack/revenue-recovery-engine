@@ -1,0 +1,216 @@
+{
+  "name": "RRE-97-Consent-Logger",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "log-consent",
+        "authentication": "headerAuth",
+        "options": {
+          "responseMode": "responseNode"
+        }
+      },
+      "id": "webhook-trigger",
+      "name": "Consent Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [260, 300],
+      "webhookId": "log-consent"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Validate consent payload\nconst input = $input.first().json;\nconst headers = $input.first().headers || {};\n\n// Required fields\nif (!input.channel) throw new Error('Missing channel');\nif (!input.consent_status) throw new Error('Missing consent_status');\nif (!input.email && !input.phone && !input.customer_id) {\n  throw new Error('Must provide email, phone, or customer_id');\n}\n\n// Validate channel\nconst validChannels = ['email', 'sms', 'whatsapp', 'push', 'all'];\nif (!validChannels.includes(input.channel)) {\n  throw new Error(`Invalid channel. Must be one of: ${validChannels.join(', ')}`);\n}\n\n// Validate consent status\nconst validStatuses = ['granted', 'revoked', 'pending'];\nif (!validStatuses.includes(input.consent_status)) {\n  throw new Error(`Invalid consent_status. Must be one of: ${validStatuses.join(', ')}`);\n}\n\n// Extract IP from headers\nconst ip_address = headers['x-forwarded-for'] || \n                   headers['x-real-ip'] || \n                   input.ip_address || \n                   null;\n\nreturn {\n  // Contact info\n  customer_id: input.customer_id || null,\n  email: input.email || null,\n  phone: input.phone || null,\n  \n  // Consent details\n  channel: input.channel,\n  consent_type: input.consent_type || 'marketing',\n  consent_status: input.consent_status,\n  \n  // Audit trail\n  consent_text: input.consent_text || 'I agree to receive marketing communications',\n  consent_version: input.consent_version || '1.0',\n  consent_source: input.consent_source || 'api',\n  \n  // Legal proof\n  ip_address: ip_address,\n  user_agent: headers['user-agent'] || input.user_agent || null,\n  page_url: input.page_url || null,\n  \n  // Metadata\n  metadata: input.metadata || {}\n};"
+      },
+      "id": "validate-consent",
+      "name": "Validate Consent",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT public.record_consent(\n  {{ $json.customer_id ? \"'\" + $json.customer_id + \"'::UUID\" : 'NULL' }},\n  {{ $json.email ? \"'\" + $json.email + \"'\" : 'NULL' }},\n  {{ $json.phone ? \"'\" + $json.phone + \"'\" : 'NULL' }},\n  '{{ $json.channel }}',\n  '{{ $json.consent_type }}',\n  '{{ $json.consent_status }}',\n  '{{ $json.consent_text.replace(/'/g, \"''\") }}',\n  '{{ $json.consent_version }}',\n  '{{ $json.consent_source }}',\n  {{ $json.ip_address ? \"'\" + $json.ip_address + \"'::INET\" : 'NULL' }},\n  {{ $json.user_agent ? \"'\" + $json.user_agent.replace(/'/g, \"''\") + \"'\" : 'NULL' }},\n  {{ $json.page_url ? \"'\" + $json.page_url + \"'\" : 'NULL' }}\n) as consent_id",
+        "options": {}
+      },
+      "id": "record-consent",
+      "name": "Record Consent",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [700, 300],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "is-revoked",
+              "leftValue": "={{ $('Validate Consent').item.json.consent_status }}",
+              "rightValue": "revoked",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-if-revoked",
+      "name": "Is Consent Revoked?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [920, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT public.add_to_suppression(\n  {{ $('Validate Consent').item.json.email ? \"'\" + $('Validate Consent').item.json.email + \"'\" : 'NULL' }},\n  {{ $('Validate Consent').item.json.phone ? \"'\" + $('Validate Consent').item.json.phone + \"'\" : 'NULL' }},\n  {{ $('Validate Consent').item.json.customer_id ? \"'\" + $('Validate Consent').item.json.customer_id + \"'::UUID\" : 'NULL' }},\n  '{{ $('Validate Consent').item.json.channel }}',\n  'unsubscribe',\n  'api',\n  NULL,\n  'Consent revoked via consent logger',\n  NULL,\n  TRUE,\n  NULL\n) as suppression_id",
+        "options": {}
+      },
+      "id": "add-suppression",
+      "name": "Add to Suppression",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1140, 200],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"success\": true,\n  \"consent_id\": \"{{ $('Record Consent').item.json.consent_id }}\",\n  \"suppression_id\": {{ $json.suppression_id ? '\"' + $json.suppression_id + '\"' : 'null' }},\n  \"channel\": \"{{ $('Validate Consent').item.json.channel }}\",\n  \"status\": \"{{ $('Validate Consent').item.json.consent_status }}\",\n  \"message\": \"Consent {{ $('Validate Consent').item.json.consent_status }} and contact added to suppression list\"\n}",
+        "options": {}
+      },
+      "id": "respond-with-suppression",
+      "name": "Respond With Suppression",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1360, 200]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"success\": true,\n  \"consent_id\": \"{{ $('Record Consent').item.json.consent_id }}\",\n  \"channel\": \"{{ $('Validate Consent').item.json.channel }}\",\n  \"status\": \"{{ $('Validate Consent').item.json.consent_status }}\",\n  \"message\": \"Consent recorded successfully\"\n}",
+        "options": {}
+      },
+      "id": "respond-success",
+      "name": "Respond Success",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1140, 400]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"success\": false,\n  \"error\": \"{{ $json.message || 'Unknown error' }}\"\n}",
+        "options": {
+          "responseCode": 400
+        }
+      },
+      "id": "respond-error",
+      "name": "Respond Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [700, 500]
+    }
+  ],
+  "connections": {
+    "Consent Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate Consent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Consent": {
+      "main": [
+        [
+          {
+            "node": "Record Consent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record Consent": {
+      "main": [
+        [
+          {
+            "node": "Is Consent Revoked?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Consent Revoked?": {
+      "main": [
+        [
+          {
+            "node": "Add to Suppression",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Success",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Add to Suppression": {
+      "main": [
+        [
+          {
+            "node": "Respond With Suppression",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "Revenue Recovery Engine"
+    },
+    {
+      "name": "Phase 6"
+    },
+    {
+      "name": "Compliance"
+    }
+  ],
+  "triggerCount": 0,
+  "pinData": {},
+  "notes": "## Consent Logger Workflow\n\n### Purpose\nRecords consent with full GDPR-compliant audit trail. When consent is revoked, automatically adds to suppression list.\n\n### Setup Instructions\n1. Replace SUPABASE_CREDENTIALS_ID with your Supabase PostgreSQL credential ID\n2. Configure webhook authentication (headerAuth)\n\n### Request Payload\n```json\n{\n  \"email\": \"customer@example.com\",\n  \"phone\": \"+1234567890\",\n  \"customer_id\": \"uuid\",\n  \"channel\": \"email\",\n  \"consent_status\": \"granted\",\n  \"consent_type\": \"marketing\",\n  \"consent_text\": \"I agree to receive marketing emails\",\n  \"consent_version\": \"1.0\",\n  \"consent_source\": \"checkout\",\n  \"page_url\": \"https://example.com/checkout\"\n}\n```\n\n### Consent Sources\n- checkout: During order checkout\n- account_creation: When creating account\n- popup: From marketing popup\n- footer_form: Newsletter signup\n- preference_center: From email preferences page\n- import: Bulk import\n- api: Direct API call\n- manual: Manual entry\n\n### Notes\n- IP address is automatically extracted from X-Forwarded-For header\n- User-Agent is captured for audit trail\n- When consent is revoked, contact is automatically suppressed"
+}

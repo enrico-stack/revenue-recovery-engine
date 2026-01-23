@@ -30,11 +30,11 @@
     {
       "parameters": {
         "operation": "executeQuery",
-        "query": "SELECT * FROM public.should_contact_customer(\n  '{{ $json.customer_id }}'::UUID,\n  'sms',\n  2,  -- max 2 SMS per 24h\n  6   -- min 6 hours between SMS\n) as result",
+        "query": "SELECT public.check_contact_compliance(\n  {{ $json.customer_id ? \"'\" + $json.customer_id + \"'::UUID\" : 'NULL' }},\n  'sms',\n  NULL,\n  {{ $json.to_phone ? \"'\" + $json.to_phone + \"'\" : 'NULL' }}\n) as compliance",
         "options": {}
       },
-      "id": "check-contact-allowed",
-      "name": "Check Contact Allowed",
+      "id": "check-compliance",
+      "name": "Check Compliance",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.5,
       "position": [700, 300],
@@ -44,6 +44,67 @@
           "name": "Supabase PostgreSQL"
         }
       }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "can-contact",
+              "leftValue": "={{ $json.compliance.can_contact }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "is-compliant",
+      "name": "Is Compliant?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [920, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM public.should_contact_customer(\n  '{{ $('Validate Input').item.json.customer_id }}'::UUID,\n  'sms',\n  2,  -- max 2 SMS per 24h\n  6   -- min 6 hours between SMS\n) as result",
+        "options": {}
+      },
+      "id": "check-contact-allowed",
+      "name": "Check Contact Allowed",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1140, 100],
+      "credentials": {
+        "postgres": {
+          "id": "SUPABASE_CREDENTIALS_ID",
+          "name": "Supabase PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"success\": false,\n  \"reason\": \"compliance_blocked\",\n  \"channel\": \"sms\",\n  \"details\": {{ JSON.stringify($json.compliance) }}\n}",
+        "options": {
+          "responseCode": 403
+        }
+      },
+      "id": "respond-compliance-blocked",
+      "name": "Respond Compliance Blocked",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1140, 500]
     },
     {
       "parameters": {
@@ -195,7 +256,36 @@
       "main": [
         [
           {
+            "node": "Check Compliance",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Compliance": {
+      "main": [
+        [
+          {
+            "node": "Is Compliant?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Compliant?": {
+      "main": [
+        [
+          {
             "node": "Check Contact Allowed",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Compliance Blocked",
             "type": "main",
             "index": 0
           }
@@ -288,10 +378,16 @@
       "name": "Phase 2"
     },
     {
+      "name": "Phase 6"
+    },
+    {
       "name": "Channel"
     },
     {
       "name": "SMS"
+    },
+    {
+      "name": "Compliance"
     }
   ],
   "triggerCount": 0,
